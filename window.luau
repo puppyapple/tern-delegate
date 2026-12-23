@@ -371,6 +371,19 @@ local function parent_for(cx: WindowCx, worker: Worker): TabInfo?
 	return nil
 end
 
+local function normalize_cwd(path: string?): string?
+	if type(path) ~= "string" then return nil end
+	local clean = path:gsub("/+$", "")
+	if clean == "" then return "/" end
+	if clean == "/private/tmp" or clean:sub(1, 13) == "/private/tmp/" then
+		return clean:sub(9)
+	end
+	if clean == "/private/var" or clean:sub(1, 13) == "/private/var/" then
+		return clean:sub(9)
+	end
+	return clean
+end
+
 function Service.bound_agent(cx: WindowCx, worker: Worker): AgentBlock?
 	if not worker_registered(worker) or not pane_on_host(cx, worker.pane, worker_host_key(worker)) then return nil end
 	local pane = cx.session:pane(worker.pane)
@@ -378,7 +391,7 @@ function Service.bound_agent(cx: WindowCx, worker: Worker): AgentBlock?
 	local tab = tab_at(cx, cx.session:tab_of(worker.pane))
 	if (tab and tab.session ~= worker.session) or (not tab and not pane.parked and not pane.floating) then return nil end
 	local agent = agent_at(cx, worker.pane)
-	return if agent and agent.command == worker.command and agent.cwd == worker.cwd then agent else nil
+	return if agent and agent.command == worker.command and normalize_cwd(agent.cwd) == normalize_cwd(worker.cwd) then agent else nil
 end
 
 function Service.session_agent(cx: WindowCx, worker: Worker, host: string, session: number): AgentBlock?
@@ -467,7 +480,7 @@ local function reconcile_workers(cx: WindowCx): boolean
 		if not member or not pane or not pane.kind or (pane.kind == "agent" and (not agent or not agent.command))
 			or (parent_member and not cx.session:pane(worker.parent)) then continue end
 		local valid = pane.kind == "agent"
-			and agent and agent.command == worker.command and agent.cwd == worker.cwd and (not tab or tab.session == worker.session)
+			and agent and agent.command == worker.command and normalize_cwd(agent.cwd) == normalize_cwd(worker.cwd) and (not tab or tab.session == worker.session)
 		if valid and not tab and not pane.parked and not pane.floating then continue end
 		if valid and (not parent_member or not cx.session:tab_of(worker.parent)) then continue end
 		if valid and parent_member and parent_for(cx, worker) then
@@ -2110,7 +2123,7 @@ local function dispatch(cx: WindowCx, req: Result, decision: Result, parent: num
 			return
 		end
 		if existing and existing.state ~= "exited" then
-			if existing.cwd ~= previous_worker.cwd then
+			if normalize_cwd(existing.cwd) ~= normalize_cwd(previous_worker.cwd) then
 				fail("worker changed its working directory. Start a worker with a different name")
 				return
 			end
@@ -3824,7 +3837,7 @@ local function execute_modal_result(cx: WindowCx, res: Result, current: Modal)
 	end
 	local function selected_worker(name: string): Worker?
 		local w = workers[worker_key(current.host_key, name)]
-		if w and w.pane == res.worker_pane and w.parent == parent and w.cwd == cwd and w.session == current.session
+		if w and w.pane == res.worker_pane and w.parent == parent and normalize_cwd(w.cwd) == normalize_cwd(cwd) and w.session == current.session
 			and not w.legacy and not restoring[w.pane] and pane_on_host(cx, w.pane, current.host_key) then
 			local live = agent_at(cx, w.pane)
 			if live and live.state ~= "exited" then return w end
@@ -4067,7 +4080,7 @@ local function open_modal_with_catalog(cx: WindowCx, parent: number, anchor: num
 	for _, snap in ipairs(eligible) do
 		local w = workers[worker_key(host_key, snap.name)]
 		if (snap.state == "idle" or snap.state == "working" or snap.state == "waiting_input")
-			and snap.cwd == cwd and w and w.parent == parent and not w.legacy and w.session == origin.session and worker_host_key(w) == host_key then
+			and normalize_cwd(snap.cwd) == normalize_cwd(cwd) and w and w.parent == parent and not w.legacy and w.session == origin.session and worker_host_key(w) == host_key then
 			table.insert(warm_list, {
 				name = snap.name, pane = snap.pane,
 				title = snap.title,
