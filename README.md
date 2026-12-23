@@ -1,3 +1,7 @@
+
+
+https://github.com/user-attachments/assets/c66bf452-de01-4e94-a8fd-c3c78569a981
+
 # tern-delegate
 
 Native multi-harness delegation and collaboration in Tern —
