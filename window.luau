@@ -3642,11 +3642,10 @@ close_modal = function(cx: WindowCx, restore_focus: boolean?)
 	modal, pending_modal = nil, nil
 	if not current then return end
 	local pane, parent_to_focus = current.pane, if current.attached then current.parent else current.anchor
-	if current.host_ssh then
-		pcall(function()
-			run_host_python(current.host_key, "acp_tap.py", { "--modal-clean", current.nonce }, { timeout_ms = 5000 }, function() end)
-		end)
-	else
+	pcall(function()
+		run_host_python(current.host_key, "acp_tap.py", { "--modal-clean", current.nonce }, { timeout_ms = 5000 }, function() end)
+	end)
+	if not current.host_ssh then
 		pcall(tern.kv.set, "modal-ctx:" .. current.nonce, nil)
 		pcall(tern.kv.set, "modal-result:" .. current.nonce, nil)
 	end
@@ -4015,14 +4014,14 @@ end
 local function consume_modal_result(cx: WindowCx, nonce: string?)
 	local current = modal
 	if not current or current.submitting or not nonce or not host_runtime.valid_token(nonce) or current.nonce ~= nonce then return end
-	if current.host_ssh then
+	if true then
 		current.submitting = true
 		local started = pcall(function()
 			run_host_python(current.host_key, "acp_tap.py", { "--modal-read", nonce }, { timeout_ms = 8000 }, function(res, next_cx)
 				if unloading or modal ~= current then return end
 				if not next_cx or res.status ~= 0 or res.stdout == "" then
 					current.submitting = nil
-					if next_cx then next_cx:toast("error", tr("Could not read remote picker result"), nil) end
+					if next_cx then next_cx:toast("error", tr("Could not read picker result"), nil) end
 					return
 				end
 				local ok, payload = pcall(tern.json.decode, res.stdout)
@@ -4148,41 +4147,29 @@ local function open_modal_with_catalog(cx: WindowCx, parent: number, anchor: num
 		end
 	end
 
-	if host_ssh then
-		local encoded_ok, encoded = pcall(tern.json.encode, modal_payload)
-		if not encoded_ok then
-			cx:toast("error", tr("Could not encode remote picker context"), tostring(encoded))
-			return
-		end
-		local generation = modal_generation
-		pending_modal = generation
-		local started = pcall(function()
-			run_host_python(host_key, "acp_tap.py", { "--modal-write", nonce }, { stdin = encoded, timeout_ms = 8000 }, function(res, next_cx)
-				if pending_modal ~= generation then return end
-				pending_modal = nil
-				if unloading or not next_cx then return end
-				if res.status ~= 0 then
-					next_cx:toast("error", tr("Could not write remote picker context"), short_text(res.stderr, 200))
-					return
-				end
-				open_block(next_cx, { nonce, "file", Service.locale(host_key) })
-			end)
-		end)
-		if not started then
+	local encoded_ok, encoded = pcall(tern.json.encode, modal_payload)
+	if not encoded_ok then
+		cx:toast("error", tr("Could not encode picker context"), tostring(encoded))
+		return
+	end
+	local generation = modal_generation
+	pending_modal = generation
+	local started = pcall(function()
+		run_host_python(host_key, "acp_tap.py", { "--modal-write", nonce }, { stdin = encoded, timeout_ms = 8000 }, function(res, next_cx)
+			if pending_modal ~= generation then return end
 			pending_modal = nil
-			cx:toast("error", tr("Could not sync remote picker context"), nil)
-		end
-		return
-	end
-
-	local stored, store_error = pcall(function()
-		tern.kv.set("modal-ctx:" .. nonce, modal_payload)
+			if unloading or not next_cx then return end
+			if res.status ~= 0 then
+				next_cx:toast("error", tr("Could not write picker context"), short_text(res.stderr, 200))
+				return
+			end
+			open_block(next_cx, { nonce, "file", Service.locale(host_key) })
+		end)
 	end)
-	if not stored then
-		cx:toast("error", tr("Could not save picker context"), tostring(store_error))
-		return
+	if not started then
+		pending_modal = nil
+		cx:toast("error", tr("Could not sync picker context"), nil)
 	end
-	open_block(cx, { nonce, "kv", Service.locale(host_key) })
 end
 
 open_delegate_picker = function(cx: WindowCx, target: number?)
