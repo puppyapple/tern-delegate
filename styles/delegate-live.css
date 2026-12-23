@@ -47,7 +47,7 @@
 .td-live-stage[data-s="waiting_input"] { --mood: var(--warn); }
 @keyframes td-live-breathe { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
 
-.td-live-head { position: relative; display: flex; flex-wrap: nowrap; align-items: center; gap: 4px; min-width: 0; }
+.td-live-head { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
 .td-live-title { font: 600 9.5px/12px var(--mono); letter-spacing: 0.12em; text-transform: uppercase; color: var(--t3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .td-live-spacer { flex: 1; }
 
@@ -66,13 +66,11 @@
 	width: 22px; height: 20px; color: var(--t2);
 }
 .td-live-root .td-live-icon.sf-el svg { width: 13px; height: 13px; transition: transform 140ms ease; }
-.td-live-root .td-live-orientation[data-dir="down"] svg { transform: rotate(90deg); }
-.td-live-root .td-live-orientation[data-mode="right"],
-.td-live-root .td-live-orientation[data-mode="bottom"] {
+.td-live-placement { flex: 0 1 auto; flex-wrap: wrap; min-width: 0; }
+.td-live-placement button.td-live-orientation.sf-el { padding: 0 5px; white-space: nowrap; }
+.td-live-placement button.td-live-orientation.sf-el[aria-pressed="true"] {
 	color: var(--accent); background-color: rgb(from var(--accent) r g b / 12%);
 }
-.td-live-orientation[data-mode="bottom"] svg { transform: rotate(90deg); }
-.td-live-root .td-live-orientation[data-mode="auto"].sf-el { color: var(--accent); }
 
 .td-live-metrics { position: relative; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; }
 .td-live-metric {
@@ -90,11 +88,9 @@
 	font: 500 8.5px/11px var(--mono); letter-spacing: 0.1em; text-transform: uppercase; color: var(--t3);
 }
 
-.td-live-root.td-live-compact .td-live-head { flex-wrap: wrap; row-gap: 4px; }
 .td-live-root.td-live-compact .td-live-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 
 @media (max-width: 1380px) {
-	.td-live-head { flex-wrap: wrap; row-gap: 4px; }
 	.td-live-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 520px) {

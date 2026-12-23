@@ -149,17 +149,20 @@ local function stage(frame: Frame): Node
 	local function segment(value: Scope, label: string): Node
 		return button(nil, "scope=" .. value, label, { txt(nil, label) }, { ["aria-pressed"] = tostring(frame.scope == value) })
 	end
+	local function placement(mode: layout.Mode, label: string): Node
+		return button("td-live-orientation", "layout=" .. mode, label, { txt(nil, label) }, {
+			["data-mode"] = mode, ["aria-pressed"] = tostring(not frame.floating and frame.mode == mode),
+		})
+	end
 	local mood = if counts.fault > 0 then "fault" elseif counts.waiting_input > 0 then "waiting_input"
 		elseif counts.working > 0 then "working" else "idle"
-	local next_mode = if frame.mode == "auto" then "right" elseif frame.mode == "right" then "bottom" else "auto"
-	local modes = { auto = t(locale, "Auto"), right = t(locale, "Right"), bottom = t(locale, "Bottom") }
 	return el("header", "td-live-stage", {
 		el("div", "td-live-head", {
 			txt("td-live-title", t(locale, "DELEGATE · LIVE")), el("span", "td-live-spacer"),
 			el("div", "td-live-segment", { segment("tab", t(locale, "Tab")), segment("all", t(locale, "All")) }),
-			button("td-live-icon td-live-orientation", "layout=" .. next_mode,
-				string.format(t(locale, "Layout: %s. Switch to %s"), modes[frame.mode], modes[next_mode]),
-				{ { k = "icon", p = { name = "split" } } }, { ["data-mode"] = frame.mode, ["data-dir"] = frame.direction }),
+			el("div", "td-live-segment td-live-placement", {
+				placement("auto", t(locale, "Auto")), placement("right", t(locale, "Right")), placement("bottom", t(locale, "Bottom")),
+			}),
 			icon("plus", "delegate=" .. frame.root, t(locale, "New delegation")),
 			icon(if frame.floating then "sidebar" else "pip", "placement", if frame.floating then t(locale, "Dock") else t(locale, "PiP")),
 		}),

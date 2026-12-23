@@ -1,4 +1,5 @@
 --!strict
+local context = require("./context_mode")
 local direct_prompt = require("./direct_prompt")
 local text_input = require("./text_input")
 
@@ -12,7 +13,7 @@ local M = {}
 
 type Field = text_input.Field
 type Result = { [string]: any }
-type ContextMode = "brief" | "handoff" | "direct"
+type ContextMode = context.Mode
 type Favorite = {
 	id: string,
 	name: string,
@@ -80,16 +81,6 @@ type PickerState = {
 	done: boolean,
 	stopped: boolean,
 }
-
-local function normalize_context_mode(raw_mode: any, raw_via_main: any): ContextMode
-	if raw_mode == "brief" or raw_mode == "handoff" or raw_mode == "direct" then
-		return raw_mode
-	end
-	if raw_via_main == false then
-		return "direct"
-	end
-	return "brief"
-end
 
 local function active_mention(field: Field): (number?, number?, string?)
 	if field.anchor ~= field.cursor then return nil, nil, nil end
@@ -357,7 +348,7 @@ local function load_favorites(): ({ Favorite }, boolean)
 		if type(row) == "table" and type(row.id) == "string" and type(row.name) == "string" and type(row.role) == "string"
 			and utf8.len(row.name) and not seen[row.id] then
 			seen[row.id] = true
-			local cm: ContextMode = normalize_context_mode(row.context_mode, row.via_main)
+			local cm: ContextMode = context.normalize(row.context_mode, row.via_main)
 			table.insert(out, {
 				id = row.id,
 				name = row.name,
@@ -365,8 +356,8 @@ local function load_favorites(): ({ Favorite }, boolean)
 				preset = nonempty(row.preset),
 				model = nonempty(row.model),
 				effort = if type(row.effort) == "string" and row.effort ~= "" then row.effort else "default",
-				context_mode = cm :: ContextMode,
-				via_main = cm ~= "direct",
+				context_mode = cm,
+				via_main = cm == "summarize",
 				notify_parent = row.notify_parent ~= false,
 				readonly = row.readonly == true,
 				no_subagents = row.no_subagents == true,
@@ -401,7 +392,7 @@ local function capture_favorite(s: PickerState, id: string, name: string): Favor
 		id = id, name = name, role = s.role,
 		preset = if s.family == "omp" then s.preset else nil,
 		model = s.model,
-		effort = s.effort, context_mode = s.context_mode, via_main = s.context_mode ~= "direct",
+		effort = s.effort, context_mode = s.context_mode, via_main = s.context_mode == "summarize",
 		notify_parent = s.notify_parent,
 		readonly = s.readonly, no_subagents = s.no_subagents,
 		goal = s.goal and supports(s, "goal"),
@@ -472,13 +463,19 @@ local function can_launch(s: PickerState): boolean
 	if needs_work_confirmation(s) and not s.work_confirmed then
 		return false
 	end
-	if s.context_mode ~= "direct" and s.parent_state == "none" then
+	if s.context_mode ~= "off" and s.parent_state == "none" then
 		return false
 	end
-	if s.context_mode == "direct" and not s.note_field.text:match("%S") then
+	if s.context_mode ~= "summarize" and not s.note_field.text:match("%S") then
 		return false
 	end
 	return true
+end
+
+local function select_context(s: PickerState)
+	local mode, notify = context.defaults(s.parent_state ~= "none", s.is_warm)
+	if not s.user_picked_ctx then s.context_mode = mode end
+	if not s.ready then s.notify_parent = notify end
 end
 
 local function select_role(s: PickerState, role_id: string)
@@ -486,7 +483,6 @@ local function select_role(s: PickerState, role_id: string)
 	if not def then
 		return
 	end
-	local was_warm = s.is_warm
 	s.is_warm = false
 	s.worker_pane = nil
 	s.warm_state = "idle"
@@ -500,11 +496,7 @@ local function select_role(s: PickerState, role_id: string)
 	if s.family == "omp" then select_preset(s, s.preset) end
 	s.model = c.default_model
 	s.effort = "default"
-	if s.parent_state == "none" then
-		s.context_mode = "direct"
-	elseif was_warm then
-		s.context_mode = "brief"
-	end
+	select_context(s)
 	s.work_confirmed = false
 	s.status_msg = nil
 	if not supports(s, "readonly") then s.readonly = false end
@@ -533,8 +525,7 @@ local function select_warm(s: PickerState, name: string)
 			s.preset = if type(w.preset_override) == "string" then w.preset_override else nil
 			s.model = if type(w.model_override) == "string" then w.model_override else nil
 			s.effort = if type(w.effort_override) == "string" and w.effort_override ~= "" then w.effort_override else "default"
-			-- Warm workers already retain their own conversation history; default to direct follow-up.
-			s.context_mode = "direct"
+			select_context(s)
 			s.readonly = w.readonly == true
 			s.no_subagents = w.no_subagents == true
 			s.goal = false
@@ -558,7 +549,8 @@ local function apply_favorite(s: PickerState, fav: Favorite): boolean
 		s.model = fav.model
 	end
 	s.effort = fav.effort
-	s.context_mode = if s.parent_state == "none" then "direct" else fav.context_mode
+	s.context_mode = if s.parent_state == "none" then "off" else fav.context_mode
+	s.user_picked_ctx = true
 	s.notify_parent = fav.notify_parent and s.parent_state ~= "none"
 	s.readonly = fav.readonly
 	s.no_subagents = fav.no_subagents
@@ -716,14 +708,14 @@ local function trigger_launch(s: PickerState, cx: BlockCx)
 		cx:render()
 		return
 	end
-	if s.context_mode ~= "direct" and s.parent_state == "none" then return end
-	if s.context_mode == "direct" and not s.note_field.text:match("%S") then
-		s.status_msg = t(s.locale, "Enter a task to send directly")
+	if s.context_mode ~= "off" and s.parent_state == "none" then return end
+	if s.context_mode ~= "summarize" and not s.note_field.text:match("%S") then
+		s.status_msg = t(s.locale, "Enter a task above")
 		cx:render()
 		focus_input(cx, NOTE_ID)
 		return
 	end
-	if s.context_mode == "direct" then
+	if s.context_mode ~= "summarize" then
 		local _, _, _, err = direct_prompt.parse(s.note_field.text, s.family, s.goal,
 			nil, supports(s, "goal"), s.locale)
 		if err then
@@ -732,6 +724,8 @@ local function trigger_launch(s: PickerState, cx: BlockCx)
 			return
 		end
 	end
+	local mode = s.context_mode
+	if mode == "snapshot" and direct_prompt.is_goal_control(s.note_field.text) then mode = "off" end
 	finish(s, cx, {
 		action = "launch",
 		target = s.target,
@@ -744,8 +738,8 @@ local function trigger_launch(s: PickerState, cx: BlockCx)
 		preset = s.preset,
 		model = s.model,
 		effort = s.effort,
-		context_mode = s.context_mode,
-		via_main = s.context_mode ~= "direct",
+		context_mode = mode,
+		via_main = mode == "summarize",
 		notify_parent = s.notify_parent and s.parent_state ~= "none",
 		readonly = s.readonly,
 		no_subagents = s.no_subagents,
@@ -787,15 +781,10 @@ local function apply_modal_context(s: PickerState, data: Result, use_file: boole
 	for _, role in ipairs(catalog.roles :: { Result }) do
 		s.choices[role.id] = choices_for(catalog, role)
 	end
-	s.ready = true
 	s.status_msg = nil
 	s.cwd = tostring(data.cwd or catalog.cwd or s.cwd)
 	s.work_allowed = data.work_allowed == true or catalog.work_allowed == true
 	s.parent_state = if type(data.parent_state) == "string" and data.parent_state ~= "" then data.parent_state else "none"
-	s.notify_parent = s.parent_state ~= "none"
-	if s.parent_state ~= "none" and (opened_from_window or (not s.user_picked_ctx and not s.note_field.text:match("%S"))) then
-		s.context_mode = "brief"
-	end
 	if type(catalog.files) == "table" then
 		for _, f in ipairs(catalog.files :: { any }) do
 			if type(f) == "string" and f ~= "" then
@@ -817,6 +806,7 @@ local function apply_modal_context(s: PickerState, data: Result, use_file: boole
 	else
 		select_role(s, tostring(catalog.roles[1].id))
 	end
+	s.ready = true
 end
 
 function M.init(cx: BlockCx, args: { string }): PickerState
@@ -843,7 +833,7 @@ function M.init(cx: BlockCx, args: { string }): PickerState
 		family = "",
 		scope = "",
 		effort = "default",
-		context_mode = "direct",
+		context_mode = "off",
 		notify_parent = false,
 		readonly = false,
 		no_subagents = false,
@@ -1184,42 +1174,41 @@ function M.view(s: PickerState, cx: BlockCx): BlockView
 	local can_no_sub = not s.is_warm and supports(s, "no_subagents")
 	local can_goal = supports(s, "goal")
 	local can_parent_ctx = s.parent_state ~= "none"
-	local can_notify_parent = can_parent_ctx
 	local warm_busy = s.is_warm and s.warm_state ~= "idle"
 	local col3_items: { Node } = {
 		tern.ui.el("div", { class = "td-sublbl", text = t(s.locale, "Context") }),
 		tern.ui.el("div", { class = "td-m-seg td-seg-full" }, {
 			tern.ui.el("span", {
-				class = "td-seg-item td-seg-eq" .. (if s.context_mode == "brief" then " td-on" else "") .. (if not can_parent_ctx then " td-dim" else ""),
-				text = t(s.locale, "Brief"),
-				title = if can_parent_ctx then t(s.locale, "The parent summarizes the task, files, constraints and acceptance criteria.") else t(s.locale, "No parent session. Use Direct."),
-				actions = if can_parent_ctx then { click = "m_ctx=brief" } else nil,
+				class = "td-seg-item td-seg-eq" .. (if s.context_mode == "off" then " td-on" else ""),
+				text = t(s.locale, "Off"),
+				title = t(s.locale, "Send only your instructions. Existing workers keep their history."),
+				actions = { click = "m_ctx=off" },
 			}),
 			tern.ui.el("span", {
-				class = "td-seg-item td-seg-eq" .. (if s.context_mode == "handoff" then " td-on" else "") .. (if not can_parent_ctx then " td-dim" else ""),
-				text = t(s.locale, "Handoff"),
-				title = if can_parent_ctx then t(s.locale, "The parent shares progress, decisions and approaches already ruled out.") else t(s.locale, "No parent session. Use Direct."),
-				actions = if can_parent_ctx then { click = "m_ctx=handoff" } else nil,
+				class = "td-seg-item td-seg-eq" .. (if s.context_mode == "snapshot" then " td-on" else "") .. (if not can_parent_ctx then " td-dim" else ""),
+				text = t(s.locale, "Snapshot"),
+				title = if can_parent_ctx then t(s.locale, "Include up to 16 KiB of recent main session output inline as read-only background. No main turn.") else t(s.locale, "No main session. Set Context to Off."),
+				actions = if can_parent_ctx then { click = "m_ctx=snapshot" } else nil,
 			}),
 			tern.ui.el("span", {
-				class = "td-seg-item td-seg-eq" .. (if s.context_mode == "direct" then " td-on" else ""),
-				text = t(s.locale, "Direct"),
-				title = t(s.locale, "Send the instructions directly to a new or existing worker."),
-				actions = { click = "m_ctx=direct" },
+				class = "td-seg-item td-seg-eq" .. (if s.context_mode == "summarize" then " td-on" else "") .. (if not can_parent_ctx then " td-dim" else ""),
+				text = t(s.locale, "Summarize"),
+				title = if can_parent_ctx then t(s.locale, "Use one main session turn to write a self-contained task brief with constraints and exclusions.") else t(s.locale, "No main session. Set Context to Off."),
+				actions = if can_parent_ctx then { click = "m_ctx=summarize" } else nil,
 			}),
 		}),
-		tern.ui.el("div", { class = "td-sublbl", text = t(s.locale, "Results") }),
+		tern.ui.el("div", { class = "td-sublbl", text = t(s.locale, "On finish") }),
 		tern.ui.el("div", { class = "td-m-seg td-seg-full" }, {
 			tern.ui.el("span", {
-				class = "td-seg-item td-seg-eq" .. (if s.notify_parent then " td-on" else "") .. (if not can_notify_parent then " td-dim" else ""),
-				text = t(s.locale, "Notify parent"),
-				title = if can_notify_parent then t(s.locale, "Send results back to the parent when the task finishes.") else t(s.locale, "No parent session. Check the worker panel for results."),
-				actions = if can_notify_parent then { click = "m_notify=async" } else nil,
+				class = "td-seg-item td-seg-eq" .. (if s.notify_parent then " td-on" else "") .. (if not can_parent_ctx then " td-dim" else ""),
+				text = t(s.locale, "Notify main"),
+				title = if can_parent_ctx then t(s.locale, "Send the result to the main session when the task finishes.") else t(s.locale, "No parent session. Check the worker panel for results."),
+				actions = if can_parent_ctx then { click = "m_notify=async" } else nil,
 			}),
 			tern.ui.el("span", {
 				class = "td-seg-item td-seg-eq" .. (if not s.notify_parent then " td-on" else ""),
-				text = t(s.locale, "Panel"),
-				title = t(s.locale, "View results in the worker panel"),
+				text = t(s.locale, "Panel only"),
+				title = t(s.locale, "View results in the worker panel without notifying the main session."),
 				actions = { click = "m_notify=wait" },
 			}),
 		}),
@@ -1266,18 +1255,12 @@ function M.view(s: PickerState, cx: BlockCx): BlockView
 			}),
 		}))
 	end
-	if s.context_mode == "brief" and s.readonly and not s.is_warm then
-		table.insert(col3_items, tern.ui.el("div", {
-			class = "td-advisor-tip",
-			text = t(s.locale, "The parent will share neutral questions, facts and file paths without its own conclusions."),
-		}))
-	end
-	if s.context_mode ~= "direct" and s.parent_state ~= "idle" then
+	if s.context_mode == "summarize" and s.parent_state ~= "idle" then
 		table.insert(col3_items, tern.ui.el("div", {
 			class = "td-advisor-tip",
 			text = if s.parent_state == "none"
-				then t(s.locale, "No active parent agent. Use Direct.")
-				else t(s.locale, "The parent is busy. Your request will queue. Use Direct to send immediately."),
+				then t(s.locale, "No main session. Set Context to Off.")
+				else t(s.locale, "The main session is busy. Choose Off or Snapshot to skip the wait."),
 		}))
 	end
 
@@ -1287,17 +1270,14 @@ function M.view(s: PickerState, cx: BlockCx): BlockView
 	})
 
 	-- ==================== COLUMN 4: Multi-line Input, @ Mentions, Guard & Actions ====================
-	local note_label = if s.context_mode == "direct"
+	local note_label = if s.context_mode ~= "summarize"
 		then (if s.is_warm then t(s.locale, "Follow-up (required)") else t(s.locale, "Task (required)"))
-		elseif s.context_mode == "handoff" then t(s.locale, "Handoff notes (optional)")
 		else t(s.locale, "Notes (optional)")
-	local note_placeholder = if s.context_mode == "direct"
+	local note_placeholder = if s.context_mode ~= "summarize"
 		then (if s.is_warm
 			then t(s.locale, "Write a follow-up. Use @ for files and ⇧↵ for a new line.")
 			else t(s.locale, "Describe the task or use /skill task. Use @ for files."))
-		elseif s.context_mode == "handoff"
-		then t(s.locale, "Add handoff notes or leave blank for the parent. Use @ for files.")
-		else t(s.locale, "Add goals or constraints, or leave blank for the parent. Use @ for files.")
+		else t(s.locale, "Add goals, constraints or exclusions, or leave blank for the main session. Use @ for files.")
 
 	local col4_items: { Node } = {
 		tern.ui.el("div", { class = "td-sublbl-row" }, {
@@ -1397,8 +1377,8 @@ function M.view(s: PickerState, cx: BlockCx): BlockView
 			then t(s.locale, "Picker unavailable. Close it and try again.")
 			elseif (needs_work_confirmation(s) and not s.work_confirmed)
 			then t(s.locale, "Confirm this is a work task")
-			elseif (s.context_mode ~= "direct" and s.parent_state == "none")
-			then t(s.locale, "No active parent agent. Use Direct.")
+			elseif (s.context_mode ~= "off" and s.parent_state == "none")
+			then t(s.locale, "No main session. Set Context to Off.")
 			else t(s.locale, "Enter a task above")
 	end
 
@@ -1431,15 +1411,12 @@ function M.view(s: PickerState, cx: BlockCx): BlockView
 			disabled = if (needs_work_confirmation(s) and not s.work_confirmed) then t(s.locale, "Confirm this is a work task") else nil,
 		}))
 	end
-	local has_note = s.note_field.text:match("%S") ~= nil
 	local primary_label = if s.done then t(s.locale, "Sending…")
 		elseif s.loading then t(s.locale, "Loading…")
 		elseif warm_busy then (if s.on_busy == "queue" then t(s.locale, "Queue ↵") else t(s.locale, "Interrupt & send ↵"))
+		elseif s.context_mode == "summarize" then t(s.locale, "Summarize & send ↵")
 		elseif s.is_warm then t(s.locale, "Follow up ↵")
-		elseif s.context_mode == "direct" then t(s.locale, "Send directly ↵")
-		elseif s.context_mode == "handoff"
-		then (if has_note then t(s.locale, "Handoff with notes") else t(s.locale, "Handoff ↵"))
-		else (if has_note then t(s.locale, "Delegate with notes") else t(s.locale, "Delegate ↵"))
+		else t(s.locale, "Send ↵")
 	table.insert(act_buttons, tern.ui.button(primary_label, {
 		actions = { click = "m_launch" }, size = "md", variant = "primary", disabled = disabled_reason,
 	}))
@@ -1681,10 +1658,7 @@ function M.event(s: PickerState, ev: UiEvent, cx: BlockCx)
 	elseif act == "m_effort" and type(value) == "string" and not s.is_warm and supports(s, "effort") then
 		if table.find(efforts_for(s.catalog, s.choices[s.role], s.model), value) then s.effort = value end
 	elseif act == "m_ctx" and type(value) == "string" then
-		if value == "direct" then
-			s.context_mode = "direct"
-			s.user_picked_ctx = true
-		elseif s.parent_state ~= "none" and (value == "brief" or value == "handoff") then
+		if value == "off" or (s.parent_state ~= "none" and (value == "snapshot" or value == "summarize")) then
 			s.context_mode = value
 			s.user_picked_ctx = true
 		end

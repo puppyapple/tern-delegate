@@ -18,7 +18,7 @@ type FrameWriter = (token: string, payload: any) -> boolean
 type Panel = {
 	pane: number, root: number, anchor: number, tab: number, token: string, floating: boolean,
 	dir: geometry.Direction, write_frame: FrameWriter, sig: string?, actions: FrameActions?,
-	last_width: number?, share_changed_at: number?,
+	needs_size: boolean?,
 }
 type Sample = { tools: { Tool }, by_key: { [string]: Tool }, keys: { [Tool]: string }, last: number, dirty: boolean, depth: number, telemetry: string? }
 type GitEntry = { code: string, ins: number, del: number }
@@ -41,7 +41,6 @@ export type Bridge = {
 }
 
 local KIND = "tern-delegate.live"
-local BOTTOM_SHARE = 0.35
 local ABOUT = "Tern Delegate Live Panel"
 local function sub_about(locale: string): string
 	return t(locale, "Tern Delegate subagent activity")
@@ -50,8 +49,6 @@ end
 local function sub_title(locale: string): string
 	return t(locale, "Delegate Subagent")
 end
-local DEFAULT_SHARE = 0.24
-local MIN_SHARE, MAX_SHARE = 0.16, 0.40
 local CORNERS: { Corner } = { "br", "tr", "bl", "tl" }
 local ACTIVE_TICK, IDLE_TICK = 450, 1200
 local WORK_REFRESH_MS = 3000
@@ -256,7 +253,7 @@ end
 
 local function new(bridge: Bridge)
 	local roots: { [number]: Root } = {}
-	local sidebar_share = DEFAULT_SHARE
+	local sizes: { [geometry.Direction]: number } = { right = 0.24, down = 0.35 }
 	local preferred_corner: Corner? = nil
 	local sub = subagents.new(nil)
 	local key: string? = nil
@@ -312,7 +309,7 @@ local function new(bridge: Bridge)
 		if not key then return end
 		local saved: { [string]: Root } = {}
 		for id, prefs in pairs(roots) do saved[tostring(id)] = prefs end
-		tern.kv.set(key, { roots = saved, sidebar_share = sidebar_share, corner = preferred_corner })
+		tern.kv.set(key, { roots = saved, sidebar_share = sizes.right, bottom_share = sizes.down, corner = preferred_corner })
 	end
 
 	local function sync_floating(cx: WindowCx, active: Panel)
@@ -320,6 +317,7 @@ local function new(bridge: Bridge)
 		if not info then return end
 		local live = info.floating == true
 		if live ~= active.floating or live ~= is_root_floating(active.root) then
+			if active.floating and not live then active.needs_size = true end
 			active.floating = live
 			set_root_floating(active.root, live)
 			active.sig = nil
@@ -336,22 +334,17 @@ local function new(bridge: Bridge)
 		end
 	end
 
-	local function sample_width(cx: WindowCx, active: Panel, now: number, flush: boolean?)
-		if active.floating or active.dir ~= "right" then return end
-		local layout = cx.session:layout(active.tab)
-		local width = layout and geometry.shares(layout.root, active.pane, 1, 1)
-		if not width then return end
-		if active.last_width and math.abs(active.last_width - width) >= 0.003 then active.share_changed_at = now end
-		active.last_width = width
-		local changed = active.share_changed_at
-		if changed and (flush or now - changed >= 700) then
-			active.share_changed_at = nil
-			local clamped = math.clamp(width, MIN_SHARE, MAX_SHARE)
-			if math.abs(sidebar_share - clamped) >= 0.003 then
-				sidebar_share = clamped
-				save()
-			end
-		end
+	local function split_resized(cx: WindowCx, tab: number, split: number, ratio: number)
+		local active = panels[tab]
+		if not active or active.floating or active.needs_size then return end
+		local layout = cx.session:layout(tab)
+		if not layout then return end
+		local _, _, divider = geometry.shares(layout.root, active.pane, 1, 1)
+		if not divider or divider.id ~= split or divider.dir ~= active.dir then return end
+		local share = divider.span * (if divider.first then ratio else 1 - ratio)
+		if share <= 0 or share >= 1 or math.abs(sizes[active.dir] - share) < 0.003 then return end
+		sizes[active.dir] = share
+		save()
 	end
 
 	local function register_panel(entry: Panel)
@@ -360,7 +353,6 @@ local function new(bridge: Bridge)
 	end
 
 	local function close_one(cx: WindowCx, active: Panel)
-		sample_width(cx, active, tern.now(), true)
 		if panels[active.tab] == active then panels[active.tab] = nil end
 		if panels_by_pane[active.pane] == active then panels_by_pane[active.pane] = nil end
 		active.write_frame(active.token, false)
@@ -389,7 +381,8 @@ local function new(bridge: Bridge)
 		subkey = if suffix == "" then "subagent_panes_v1" else "subagent_panes_v1:" .. suffix
 		local raw = tern.kv.get(key :: string)
 		if type(raw) == "table" then
-			if type(raw.sidebar_share) == "number" then sidebar_share = math.clamp(raw.sidebar_share, MIN_SHARE, MAX_SHARE) end
+			if type(raw.sidebar_share) == "number" and raw.sidebar_share > 0 and raw.sidebar_share < 1 then sizes.right = raw.sidebar_share end
+			if type(raw.bottom_share) == "number" and raw.bottom_share > 0 and raw.bottom_share < 1 then sizes.down = raw.bottom_share end
 			if table.find(CORNERS, raw.corner) then preferred_corner = raw.corner end
 			if type(raw.roots) == "table" then
 				for id, entry in pairs(raw.roots) do
@@ -419,7 +412,7 @@ local function new(bridge: Bridge)
 		end
 	end
 
-	local function refocus(cx: WindowCx)
+	local function refocus(cx: WindowCx, explicit: boolean?)
 		if bridge.modal_active() then return end
 		local focused = cx.session:focused()
 		local active = focused and panels_by_pane[focused]
@@ -429,7 +422,10 @@ local function new(bridge: Bridge)
 		elseif focused then
 			parent = popout_parents[focused]
 		end
-		if parent and cx.session:pane(parent) then cx.layout:focus(parent) end
+		if parent and focused and cx.session:pane(parent) then
+			local tab = cx.session:tab_of(focused)
+			if explicit or (tab and cx.session:tab_of(parent) == tab) then cx.layout:focus(parent) end
+		end
 	end
 
 	local function focus_event(cx: WindowCx, pane: number?)
@@ -596,7 +592,7 @@ local function new(bridge: Bridge)
 				local body, dock = subview.render(record, pinned, overflow, now, locale)
 				local started = tern.now()
 				local ok, applied = pcall(function(): boolean
-					if parent ~= popout_parents[pane] or cx.session:tab_of(pane) ~= cx.session:tab_of(parent) then
+					if parent ~= popout_parents[pane] then
 						local parent_info = cx.session:pane(parent)
 						if not parent_info or parent_info.parked or parent_info.floating then return false end
 						-- Clear the old tool content before the slot crosses to another parent.
@@ -825,7 +821,7 @@ local function new(bridge: Bridge)
 		if not width then over, width = rightmost(layout.root, 1) end
 		if over == active.pane then over = active.anchor end
 		local ok, err = cx.layout:float(active.pane, over, corner, {
-			focus = false, size = { math.clamp(sidebar_share / math.max(width or 1, 0.25), 0.32, 0.66), 0.82 },
+			focus = false, size = { math.clamp(sizes.right / math.max(width or 1, 0.25), 0.32, 0.66), 0.82 },
 		})
 		if not ok then
 			local locale = bridge.locale(cx, active.root)
@@ -845,8 +841,14 @@ local function new(bridge: Bridge)
 		return auto_dirs[tab] or "right"
 	end
 
-	local function move_panel_dir(cx: WindowCx, active: Panel, dir: geometry.Direction, total_cols: number?, total_rows: number?): boolean
-		if active.floating or active.dir == dir then return true end
+	local function restore_size(cx: WindowCx, active: Panel, dir: geometry.Direction): boolean
+		if not geometry.restore(cx, active.tab, active.pane, dir, sizes[dir]) then return false end
+		active.dir, active.sig, active.needs_size = dir, nil, nil
+		return true
+	end
+
+	local function move_panel_dir(cx: WindowCx, active: Panel, dir: geometry.Direction): boolean
+		if active.needs_size and restore_size(cx, active, dir) then return true end
 		local layout = cx.session:layout(active.tab)
 		if not layout then return false end
 		local target: number? = nil
@@ -867,29 +869,23 @@ local function new(bridge: Bridge)
 		if not target or target == active.pane then return false end
 		local moved = cx.layout:move(active.pane, target, dir, { focus = false })
 		if not moved then return false end
-		active.dir = dir
-		active.sig = nil
-		if dir == "down" and total_rows and total_rows >= 12 then
-			local delta = math.round(total_rows * (0.5 - BOTTOM_SHARE))
-			if delta > 0 then pcall(function() cx.layout:resize(active.pane, "up", -delta) end) end
-		elseif dir == "right" and total_cols and total_cols >= 30 then
-			local delta = math.round(total_cols * (0.5 - sidebar_share))
-			if delta > 0 then pcall(function() cx.layout:resize(active.pane, "left", -delta) end) end
-		end
-		return true
+		active.needs_size = true
+		return restore_size(cx, active, dir)
 	end
 
 	local function open_panel(cx: WindowCx, root: number, tab: number, anchor: number, dir: geometry.Direction): Panel?
 		local layout = cx.session:layout(tab)
 		if not layout then return nil end
-		local target, width = rightmost(layout.root, 1)
+		local target = rightmost(layout.root, 1)
 		if dir == "down" and geometry.shares(layout.root, anchor, 1, 1) then target = anchor end
 		if not target then return nil end
+		local width, height = geometry.shares(layout.root, target, 1, 1)
+		if not width or not height then return nil end
 		local token = tern.sha256(window_key .. ":" .. tostring(tab) .. ":" .. tostring(tern.now())
 			.. ":" .. tostring(math.random())):sub(1, 32)
 		local pane = cx:new_block(KIND, { token, window_key, bridge.locale(cx, root) }, "beside", {
 			target = target, dir = dir, focus = false,
-			ratio = if dir == "down" then BOTTOM_SHARE else math.clamp(sidebar_share / math.max(width, 0.01), 0.16, 0.75),
+			ratio = geometry.local_share(sizes[dir], if dir == "right" then width else height),
 		})
 		if not pane then
 			tern.log.warn("tern-delegate could not open Delegate Live block")
@@ -938,8 +934,9 @@ local function new(bridge: Bridge)
 		if active and active.root ~= root then
 			close_one(cx, active)
 			active = nil
-		elseif active and active.dir ~= dir and not active.floating then
-			if not move_panel_dir(cx, active, dir :: geometry.Direction, nil, nil) then
+		elseif active and cx.session:tab_of(active.pane) == tab
+			and (active.dir ~= dir or active.needs_size) and not active.floating then
+			if not move_panel_dir(cx, active, dir :: geometry.Direction) then
 				close_one(cx, active)
 				active = nil
 			end
@@ -964,7 +961,7 @@ local function new(bridge: Bridge)
 				locale = locale,
 				root = root, anchor = entry.anchor, scope = scope, mode = roots[root].mode or "auto",
 				direction = entry.dir, floating = entry.floating,
-				compact = entry.floating or (entry.dir == "right" and sidebar_share <= 0.21),
+				compact = entry.floating or (entry.dir == "right" and sizes.right <= 0.21),
 				agents = rows, repos = files, feed = feed, popouts = config.enabled, limit = config.limit,
 				health = "", lite = lite,
 			}
@@ -1069,10 +1066,7 @@ local function new(bridge: Bridge)
 		end
 		if want_panel and root and tab and anchor then
 			local active = panels[tab]
-			if active and active.root == root then
-				active.anchor = anchor
-				sample_width(cx, active, now)
-			end
+			if active and active.root == root then active.anchor = anchor end
 			if not lite and not near_budget(clock) and cx.hosts:current().kind == "local" then git(cx, rows, now, clock, fresh_work) end
 			for _, r in ipairs(rows) do
 				local s = samples[r.pane]
@@ -1186,9 +1180,7 @@ local function new(bridge: Bridge)
 	local function attach(cx: WindowCx, pane: number, token: string): boolean
 		if not runtime.valid_token(token) then return false end
 		local info = cx.session:pane(pane)
-		local tab = info and info.tab
-		local layout = tab and cx.session:layout(tab)
-		if not info or info.block ~= KIND or not tab or not layout then return false end
+		if not info or info.block ~= KIND then return false end
 		local bound = panels_by_pane[pane]
 		if bound then
 			if bound.token ~= token then return false end
@@ -1196,6 +1188,9 @@ local function new(bridge: Bridge)
 			schedule(0)
 			return true
 		end
+		local tab = info.tab
+		local layout = tab and cx.session:layout(tab)
+		if not tab or not layout then return false end
 		local anchor: number? = nil
 		local focused = cx.session:focused()
 		local host_panes = bridge.host_panes(cx, pane)
@@ -1227,20 +1222,10 @@ local function new(bridge: Bridge)
 		roots[root] = prefs
 		prefs.enabled = true
 		if panels[tab] then close_one(cx, panels[tab]) end
-		local function split_of(tree: TabTree): geometry.Direction?
-			for i = 1, 2 do
-				local child = tree[i]
-				if child then
-					if child.pane == pane then return tree.split :: geometry.Direction? end
-					local found = split_of(child)
-					if found then return found :: geometry.Direction end
-				end
-			end
-			return nil
-		end
 		local current = cx.session:layout(tab) or layout
+		local _, _, divider = geometry.shares(current.root, pane, 1, 1)
 		local entry: Panel = { pane = pane, root = root, anchor = anchor, tab = tab, token = token,
-			dir = split_of(current.root) or "right", floating = info.floating == true,
+			dir = if divider then divider.dir else "right", floating = info.floating == true, needs_size = true,
 			write_frame = bridge.frame_writer(cx, pane) }
 		register_panel(entry)
 		if prefs.floating and not entry.floating then entry.floating = float_panel(cx, entry, current) end
@@ -1267,7 +1252,6 @@ local function new(bridge: Bridge)
 						auto_dirs[active.tab] = geometry.direction(total_cols, total_rows, previous == "down")
 						local target_dir = direction(active.root, active.tab) :: geometry.Direction
 						if auto_dirs[active.tab] ~= previous and target_dir ~= active.dir then
-							move_panel_dir(cx, active, target_dir :: geometry.Direction, total_cols, total_rows)
 							sync(cx)
 						end
 					end
@@ -1284,7 +1268,7 @@ local function new(bridge: Bridge)
 		local pane = tonumber(value)
 		if act == "focus" and pane and actions.panes[pane] then
 			if pane == active.anchor then
-				refocus(cx)
+				refocus(cx, true)
 			elseif bridge.focus_pane then
 				bridge.focus_pane(cx, pane)
 			else
@@ -1312,6 +1296,11 @@ local function new(bridge: Bridge)
 		elseif act == "layout" or act == "orientation" then
 			local mode = geometry.mode(value)
 			if not mode then return false end
+			if cx.session:tab_of(active.pane) ~= active.tab then
+				local dir = if mode == "auto" then auto_dirs[active.tab] or "right" elseif mode == "bottom" then "down" else "right"
+				if not move_panel_dir(cx, active, dir :: geometry.Direction) then return false end
+				cx.layout:focus(active.anchor)
+			end
 			return toggle(cx, active.root, mode)
 		elseif act == "clear_reads" then
 			last_cleared = tern.now()
@@ -1381,7 +1370,10 @@ local function new(bridge: Bridge)
 			return if a then a.root else (pane and popout_parents[pane] or nil)
 		end,
 		aux_on_tab = function(cx: WindowCx, tab: number): number
-			local count = if panels[tab] then 1 else 0
+			local count = 0
+			for pane in pairs(panels_by_pane) do
+				if cx.session:tab_of(pane) == tab then count += 1 end
+			end
 			for pane in pairs(popout_parents) do
 				if cx.session:tab_of(pane) == tab then count += 1 end
 			end
@@ -1401,12 +1393,14 @@ local function new(bridge: Bridge)
 				schedule(0)
 			end
 		end,
+		split_resized = split_resized,
 		float_moved = function(ev: FloatMovedEvent)
 			local a = panels_by_pane[ev.pane]
 			if not a then return end
 			if ev.corner then preferred_corner = ev.corner end
 			if ev.docked then
 				a.floating = false
+				a.needs_size = true
 				set_root_floating(a.root, false)
 			else
 				a.floating = true

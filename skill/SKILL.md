@@ -19,7 +19,17 @@ If a non-login shell cannot find the CLI, try
 Choose a role that supports the requested restrictions. Give each new task a
 unique ASCII `--name`, a short display `--title`, and an absolute `--cwd`.
 Include the goal, relevant paths, permitted changes, and acceptance criteria.
-The worker receives your brief. Supply any context it needs from this chat.
+For CLI sends, include any context the worker needs in your brief.
+
+In the picker, **Context** defaults to **Snapshot** for a new worker with
+a main agent. It adds up to 16 KiB of recent conversation to the prompt
+without a main-agent turn. Choose **Off** for sensitive conversations.
+It is the default for warm workers and when there is no main agent.
+Use **Summarize** for a long discussion. The main agent spends one turn
+writing a brief with the decisions, exclusions and constraints.
+
+**On finish** defaults to **Notify main** when available. This also works
+with Off and Snapshot. Choose **Panel only** to skip the return message.
 
 ```sh
 tern-delegate send ROLE "Trace the login failure in src/auth. Report evidence and file locations. Do not edit files." \
@@ -85,6 +95,13 @@ tern-delegate retry NAME --wait --return-on-waiting --json
 ```
 
 ## Inspect and control workers
+
+In Carly, use `await(plugins["tern-delegate"].list()).workers` to find
+permitted active workers in the current session and host. Use `show(name,
+"slot")` or `show(name, "tab")` and `send(name, prompt)` even when the
+original parent pane is unavailable. Use `notify_parent = true` only from
+the original live main agent. Carly cannot set commands, backends, hosts
+or permission grants.
 
 ```sh
 tern-delegate read NAME          # inspect recent output

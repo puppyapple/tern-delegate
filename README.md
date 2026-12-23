@@ -81,6 +81,34 @@ Use `tern-delegate pick` to choose interactively or `tern-delegate panel toggle`
 to open the Live Panel. See the [agent skill](skill/SKILL.md) for busy
 workers, approvals, retries, and waiting from outside a Tern agent pane.
 
+### Choose what to share
+
+The picker separates **Context** from **On finish**.
+
+| Context | What the worker receives |
+| --- | --- |
+| **Off** | Your instructions only. This is the default for follow-ups and when there is no main agent. A warm worker keeps its own history. |
+| **Snapshot** | Your task plus up to 16 KiB of recent conversation. This is the default for a new worker with a main agent. You can also select it for a follow-up. |
+| **Summarize** | The main agent spends one turn writing and sending a self-contained brief with constraints, decisions and rejected approaches. |
+
+**Notify main** sends the result back automatically, including with Off and
+Snapshot. It is selected when a main agent is available. Choose **Panel only**
+to skip that message. Off and Snapshot dispatch directly without spending
+a main-agent turn.
+
+Snapshot reads recent user and assistant messages, falling back to the pane
+surface if needed. It strips terminal controls and masks common credentials.
+The excerpt travels in the worker prompt, so it works across hosts and in
+read-only sessions without a shared file. It can remain in queued requests
+or worker history. Choose Off if the conversation contains sensitive data.
+If capture fails, the picker keeps your task for a retry.
+
+Earlier favorites still work. Direct maps to Off, and Brief and Handoff
+map to Summarize.
+
+In the Live Panel, click **Right** or **Bottom** to leave **Auto** in one
+step. The panel remembers sidebar width and tray height separately.
+
 ## Why `tern-delegate` vs asking Carly directly?
 
 Ask Carly directly for a one-off task where the choice of worker and layout
@@ -202,7 +230,12 @@ await(plugins["tern-delegate"].show(result.worker, "slot"))
 
 `send` returns acceptance and the worker name. Queued or interrupting
 requests have no turn ID yet. Use `"tab"` in place of `"slot"` to open
-the worker tab. The picker, Live Panel, and CLI work independently of Carly.
+the worker tab. Carly lists and shows active workers on the current host
+and session that pass the workspace policy, even without a live parent pane.
+Send a follow-up by worker name. Only the original live main agent can
+request `notify_parent = true` on a follow-up. Carly accepts configured
+roles and launch options only. It cannot override the command, backend,
+host or permission grants.
 
 ## Remote hosts
 

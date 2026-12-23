@@ -6,12 +6,14 @@ local Service = {}
 local output = require("./output")
 local tsp = require("./tsp")
 local direct_prompt = require("./direct_prompt")
+local context = require("./context_mode")
 local live_panel = require("./live_panel")
 local live_view = require("./live_view")
 local live_layout = require("./live_layout")
 
 type Placement = "child_tab" | "tab" | "slot" | "park" | "float" | "split"
 type ParentTarget = { host: string, session: number, cwd: string, command: string, pane_cwd: string? }
+type CarlyOrigin = { host: string, session: number, pane: number }
 type Worker = {
 	name: string, title: string?, role: string, scope: string, family: string, cwd: string,
 	pane: number, parent: number, session: number, command: string, fingerprint: string,
@@ -21,7 +23,7 @@ type Worker = {
 	tap_file: string?, tap_seq: number?, host_key: string?, goal_capable: boolean?, notify_target: ParentTarget?, notify_work_confirmed: boolean?,
 }
 type Result = { [string]: any }
-type QueuedTurn = { request: Result, parent: number?, queued_at: number, notify_target: ParentTarget? }
+type QueuedTurn = { request: Result, parent: number?, queued_at: number, notify_target: ParentTarget?, snapshot: string?, carly_session: number? }
 type Responder = {
 	done: (Result, WindowCx?) -> (),
 	current: (WindowCx) -> boolean,
@@ -29,7 +31,7 @@ type Responder = {
 }
 type DispatchOptions = {
 	queued: QueuedTurn?, targeted: boolean?, notify_target: ParentTarget?, remote_seq: number?,
-	responder: Responder,
+	responder: Responder, snapshot: string?, carly_session: number?,
 }
 type WaitingEpisode = {
 	turn_id: string, timer: TimerHandle?, snippet: string?, parent_message: string?, sending: boolean?,
@@ -379,6 +381,19 @@ function Service.bound_agent(cx: WindowCx, worker: Worker): AgentBlock?
 	return if agent and agent.command == worker.command and agent.cwd == worker.cwd then agent else nil
 end
 
+function Service.session_agent(cx: WindowCx, worker: Worker, host: string, session: number): AgentBlock?
+	if worker.session ~= session or worker_host_key(worker) ~= host or worker.legacy or restoring[worker.pane] then
+		return nil
+	end
+	local agent = Service.bound_agent(cx, worker)
+	return if agent and agent.state ~= "exited" then agent else nil
+end
+
+function Service.has_layout_parent(cx: WindowCx, worker: Worker, host: string): boolean
+	return pane_on_host(cx, worker.parent, host) and parent_at(cx, worker.parent) == worker.parent
+		and parent_for(cx, worker) ~= nil
+end
+
 function Service.matches_launch(cx: WindowCx, worker: Worker, decision: Result): boolean
 	local agent = Service.bound_agent(cx, worker)
 	return agent ~= nil and agent.state ~= "exited" and agent.model == decision.observed_model
@@ -585,6 +600,8 @@ local function load_state(cx: WindowCx)
 						request._host = host
 						request.work_confirmed = nil
 						return { request = request, parent = worker.parent,
+							snapshot = if type(item.snapshot) == "string" then item.snapshot else nil,
+							carly_session = if item.carly_session == worker.session then worker.session else nil,
 							notify_target = if valid_parent_target(item.notify_target) then item.notify_target else nil,
 							queued_at = if type(item.queued_at) == "number" then item.queued_at else os.time() }
 					end
@@ -727,6 +744,17 @@ local function name_tab(cx: WindowCx, tab: number, label: string, position: numb
 	cx.layout:order_tab(tab, position)
 end
 
+local function observed_placement(cx: WindowCx, worker: Worker): Placement
+	local pane = cx.session:pane(worker.pane)
+	if not pane or worker.deferred then return worker.placement end
+	if pane.parked then return "park" end
+	if pane.floating then return "float" end
+	if worker.placement == "child_tab" or worker.placement == "tab" then return worker.placement end
+	local tab = tab_at(cx, pane.tab)
+	if tab and tab.panes == 1 + panel.aux_on_tab(cx, tab.id) then return "child_tab" end
+	return if slot == worker.pane then "slot" else "split"
+end
+
 local function tab_workers(cx: WindowCx, parent: number, tab: TabInfo): { Worker }?
 	local members: { Worker } = {}
 	for _, worker in pairs(workers) do
@@ -769,6 +797,8 @@ local function sync_tree(cx: WindowCx, parent_pane: number)
 	for _, worker in pairs(workers) do
 		if worker.parent == parent_pane and not restoring[worker.pane] and not worker.legacy and not worker.deferred and worker.pane ~= slot
 			and (worker.placement == "child_tab" or worker.placement == "tab") then
+			local info = cx.session:pane(worker.pane)
+			if not info or info.parked or info.floating or not info.tab then continue end
 			table.insert(candidates, worker)
 		end
 	end
@@ -814,7 +844,7 @@ local function sync_tree(cx: WindowCx, parent_pane: number)
 	end
 end
 
-local function place(cx: WindowCx, worker: Worker, placement: Placement, focus: boolean): (boolean, string?)
+local function place(cx: WindowCx, worker: Worker, placement: Placement, focus: boolean, slot_anchor: number?): (boolean, string?)
 	local pane = worker.pane
 	local old: Placement = worker.placement
 	local old_slot = slot
@@ -835,14 +865,15 @@ local function place(cx: WindowCx, worker: Worker, placement: Placement, focus: 
 			panel.before_move(cx, pane, nil)
 			ok, why = cx.layout:park(pane)
 		end
-	elseif not parent_for(cx, worker) then
+	elseif not slot_anchor and not parent_for(cx, worker) then
 		why = "worker's parent pane is unavailable"
 	elseif placement == "float" then
 		panel.before_move(cx, pane, cx.session:tab_of(worker.parent))
 		ok, why = cx.layout:float(pane, worker.parent, "br", { focus = focus, size = { .46, .60 } })
 	else
 		local previous = if placement == "slot" and slot ~= pane then worker_at(slot) else nil
-		if previous and previous.session == worker.session and worker_host_key(previous) == worker_host_key(worker)
+		if previous and observed_placement(cx, previous) == "slot"
+			and previous.session == worker.session and worker_host_key(previous) == worker_host_key(worker)
 			and not restoring[previous.pane] and not previous.legacy and Service.bound_agent(cx, previous) then
 			previous.placement = "child_tab"
 			slot = nil
@@ -855,8 +886,9 @@ local function place(cx: WindowCx, worker: Worker, placement: Placement, focus: 
 			old_slot = nil
 			sync_tree(cx, previous.parent)
 		end
-		panel.before_move(cx, pane, cx.session:tab_of(worker.parent))
-		ok = cx.layout:move(pane, worker.parent, "right", { focus = focus })
+		local anchor = slot_anchor or worker.parent
+		panel.before_move(cx, pane, cx.session:tab_of(anchor))
+		ok = cx.layout:move(pane, anchor, "right", { focus = focus })
 		if ok and placement == "slot" then
 			slot = pane
 		end
@@ -915,13 +947,14 @@ local function snapshots_for_host(cx: WindowCx, host: string): { Snapshot }
 		local agent = agents[worker.pane]
 		local turn = turns[worker.pane]
 		if pane or agent then
+			local placement = observed_placement(cx, worker)
 			table.insert(list, {
 				name = worker.name, title = worker.title, role = worker.role, scope = worker.scope, family = worker.family,
 				cwd = worker.cwd, pane = worker.pane, queue_len = queue_len(worker),
 				state = if worker.legacy then "legacy" elseif agent then tostring(agent.state) else (if pane and pane.exited ~= nil then "exited" else "starting"),
-				parked = pane ~= nil and pane.parked == true, in_slot = slot == worker.pane,
+				parked = pane ~= nil and pane.parked == true, in_slot = placement == "slot",
 				model = agent and type(agent.model) == "string" and agent.model or nil,
-				turn_id = turn and turn.id or nil, skill = worker.skill, placement = worker.placement,
+				turn_id = turn and turn.id or nil, skill = worker.skill, placement = placement,
 				readonly = worker.readonly, preset_override = worker.preset_override,
 				model_override = worker.model_override, effort_override = worker.effort_override, no_subagents = worker.no_subagents,
 			})
@@ -1947,7 +1980,7 @@ local function char_len(s: string): number
 	return utf8.len(s) or #s
 end
 
-local function compose_prompt(req: Result, decision: Result, is_new_worker: boolean): (string?, string?)
+local function compose_prompt(req: Result, decision: Result, is_new_worker: boolean, snapshot: string?): (string?, string?)
 	local locale = Service.locale(req._host)
 	local receipt = i18n.text(locale, "\n\nSummarize the result, files changed, verification and remaining risks.")
 	local readonly = i18n.text(locale, "\n\nAnalysis only. Do not edit, create, or delete files.")
@@ -1978,9 +2011,14 @@ local function compose_prompt(req: Result, decision: Result, is_new_worker: bool
 		if max_chars and char_len(objective) > max_chars then
 			return nil, tr("Goal objective exceeds the ") .. tostring(max_chars) .. tr("-character limit for ") .. tostring(decision.family) .. tr(". Shorten the prompt.")
 		end
+		if snapshot then
+			local combined = direct_prompt.with_snapshot(objective, snapshot, max_chars)
+			if not combined then return nil, tr("No room for a snapshot. Shorten the goal or choose Off.") end
+			objective = combined
+		end
 		return "/goal " .. objective, nil
 	end
-	local prompt = raw_prompt
+	local prompt = if snapshot then assert(direct_prompt.with_snapshot(raw_prompt, snapshot)) else raw_prompt
 	if type(req.skill) == "string" and req.skill ~= "" then
 		prompt = prefix .. req.skill .. i18n.text(locale, "\n\nRead the skill instructions before starting.\n\n") .. prompt
 	end
@@ -2038,12 +2076,24 @@ local function dispatch(cx: WindowCx, req: Result, decision: Result, parent: num
 		return
 	end
 	local existing = previous_worker and agent_at(cx, previous_worker.pane)
+	if opts.carly_session and req.notify_parent and (not parent or not opts.notify_target
+		or opts.notify_target.session ~= opts.carly_session
+		or not same_parent(parent_target(cx, parent, target_host_key), opts.notify_target)) then
+		fail("notification target is no longer available")
+		return
+	end
 	if previous_worker then
 		if previous_worker.legacy then
 			fail("this name belongs to a legacy worker. Stop it before using the name")
 			return
 		end
-		if not parent_for(cx, previous_worker) or not pane_on_host(cx, previous_worker.parent, target_host_key)
+		if opts.carly_session then
+			existing = Service.session_agent(cx, previous_worker, target_host_key, opts.carly_session)
+			if not existing or (req.notify_parent and previous_worker.parent ~= parent) then
+				fail("worker or notification target is no longer available")
+				return
+			end
+		elseif not parent_for(cx, previous_worker) or not pane_on_host(cx, previous_worker.parent, target_host_key)
 			or not Service.bound_agent(cx, previous_worker) then
 			fail("worker pane, parent, or launch identity changed")
 			return
@@ -2096,7 +2146,7 @@ local function dispatch(cx: WindowCx, req: Result, decision: Result, parent: num
 	local replacing = previous_worker ~= nil and (req.fresh == true or not existing or existing.state == "exited")
 	local new_worker = previous_worker == nil or replacing
 	local placement: Placement = if req.placement then req.placement :: Placement
-		elseif previous_worker then previous_worker.placement else Service.placement(decision.default_placement) or "child_tab"
+		elseif previous_worker then observed_placement(cx, previous_worker) else Service.placement(decision.default_placement) or "child_tab"
 	local wait = req.wait == true
 	local timeout = request_timeout(req)
 	local focus = req.focus == true
@@ -2113,7 +2163,7 @@ local function dispatch(cx: WindowCx, req: Result, decision: Result, parent: num
 		return
 	end
 
-	local prompt, prompt_err = compose_prompt(req, decision, new_worker)
+	local prompt, prompt_err = compose_prompt(req, decision, new_worker, opts.snapshot)
 	if not prompt then
 		fail(prompt_err or "invalid prompt")
 		return
@@ -2154,7 +2204,7 @@ local function dispatch(cx: WindowCx, req: Result, decision: Result, parent: num
 					model = req.model, effort = req.effort, no_subagents = req.no_subagents, goal = req.goal,
 					on_busy = "reject", _host = target_host_key, worker_pane = worker.pane,
 				},
-				parent = parent, queued_at = os.time(), notify_target = opts.notify_target,
+				parent = parent, queued_at = os.time(), notify_target = opts.notify_target, snapshot = opts.snapshot, carly_session = opts.carly_session,
 			}
 			if mode == "queue" then
 				if #state.pending_queue >= MAX_QUEUE then
@@ -2213,12 +2263,15 @@ local function dispatch(cx: WindowCx, req: Result, decision: Result, parent: num
 			tap_prev_seq = tap_cursor(worker)
 		end
 		local pinfo = cx.session:pane(worker.pane)
-		local anchor = parent_for(cx, worker)
-		local shown_tab = if current_focus then cx.session:tab_of(current_focus) else nil
 		if worker.family ~= "omp" and pinfo and pinfo.parked == true then
-			if anchor and anchor.id == shown_tab then
-				-- Keep the ACP stream mounted while retaining focus on its parent.
-				local moved = cx.layout:move(worker.pane, worker.parent, "right", { focus = false })
+			local anchor = worker.parent
+			if opts.carly_session and not req.notify_parent and parent and not Service.has_layout_parent(cx, worker, target_host_key) then
+				anchor = parent
+			end
+			local tab = tab_at(cx, cx.session:tab_of(anchor))
+			if tab and tab.session == worker.session and current_focus and tab.id == cx.session:tab_of(current_focus)
+				and pane_on_host(cx, anchor, target_host_key) and cx.session:pane(anchor) then
+				local moved = cx.layout:move(worker.pane, anchor, "right", { focus = false })
 				if not moved then
 					fail("could not mount the ACP worker beside its parent")
 					return
@@ -2295,7 +2348,7 @@ local function dispatch(cx: WindowCx, req: Result, decision: Result, parent: num
 	local turn = begin_turn(cx, worker, cursor, tap_prev_seq, notify_parent, new_worker, req.work_confirmed, if notify_parent then binding else nil)
 	local placed, place_error = pcall(function()
 		if title_changed then sync_tree(cx, worker.parent) end
-		if not worker.deferred and (new_worker or placement ~= worker.placement or focus) then
+		if not worker.deferred and (new_worker or (req.placement and placement ~= observed_placement(cx, worker)) or focus) then
 			if placement == "park" and worker.family ~= "omp" then
 				worker.deferred = true
 				worker.placement = placement
@@ -2343,7 +2396,7 @@ local function focus_pane_synced(cx: WindowCx, pane: number)
 	end
 end
 
-local function worker_action(cx: WindowCx, worker: Worker, op: string, req: Result): Result
+local function worker_action(cx: WindowCx, worker: Worker, op: string, req: Result, slot_anchor: number?): Result
 	local ok, why = true, nil :: string?
 	if restoring[worker.pane] or not Service.bound_agent(cx, worker) then
 		return { ok = false, error = "worker pane, parent, or launch identity changed" }
@@ -2360,7 +2413,8 @@ local function worker_action(cx: WindowCx, worker: Worker, op: string, req: Resu
 			if ok then focus_pane_synced(cx, worker.pane) end
 		end
 	elseif op == "show" then
-		ok, why = place(cx, worker, if req.tab == true then "child_tab" else "slot", req.focus ~= false)
+		ok, why = place(cx, worker, if req.tab == true or slot_anchor == worker.pane then "child_tab" else "slot",
+			req.focus ~= false, slot_anchor)
 	elseif op == "hide" then
 		ok, why = place(cx, worker, "child_tab", false)
 	elseif op == "park" then
@@ -2475,7 +2529,7 @@ pump_worker = function(cx: WindowCx, worker: Worker)
 			state.dispatching = nil
 		else
 			dispatch(next_cx, item.request, decision, item.parent, {
-				queued = item, notify_target = item.notify_target,
+				queued = item, notify_target = item.notify_target, snapshot = item.snapshot, carly_session = item.carly_session,
 				responder = { current = current, done = function(result, ready_cx)
 					if not ready_cx or not current() then return end
 					Service.toast(ready_cx, item.request, result)
@@ -2499,9 +2553,15 @@ local function recovery_agent(cx: WindowCx, worker: Worker): AgentBlock?
 	return Service.bound_agent(cx, worker)
 end
 
-local function authorize_recovery(cx: WindowCx, worker: Worker, confirmed: boolean, callback: (WindowCx, AgentBlock) -> (), fail: (string, WindowCx?) -> ())
-	local agent = recovery_agent(cx, worker)
-	if not agent or not pane_on_host(cx, worker.parent, worker_host_key(worker)) then
+local function authorize_recovery(cx: WindowCx, worker: Worker, confirmed: boolean, callback: (WindowCx, AgentBlock) -> (),
+	fail: (string, WindowCx?) -> (), carly: CarlyOrigin?)
+	local function resolve(ready: WindowCx): AgentBlock?
+		if carly then return Service.session_agent(ready, worker, carly.host, carly.session) end
+		if not pane_on_host(ready, worker.parent, worker_host_key(worker)) then return nil end
+		return recovery_agent(ready, worker)
+	end
+	local agent = resolve(cx)
+	if not agent then
 		fail("worker pane, parent, or launch identity changed", cx)
 		return
 	end
@@ -2513,9 +2573,9 @@ local function authorize_recovery(cx: WindowCx, worker: Worker, confirmed: boole
 		work_confirmed = confirmed, personal_only = worker.scope == "personal",
 		goal_capable = worker.goal_capable,
 	}, function(decision, later)
-		local live = recovery_agent(later, worker)
+		local live = resolve(later)
 		local model = if live and type(live.model) == "string" then live.model else nil
-		if not live or not pane_on_host(later, worker.parent, worker_host_key(worker)) or model ~= live_model
+		if not live or model ~= live_model
 			or decision.scope ~= worker.scope or decision.role ~= worker.role
 			or decision.cwd ~= worker.cwd or decision.fingerprint ~= worker.fingerprint
 			or (worker.scope == "work" and decision.work_allowed ~= true) then
@@ -2802,8 +2862,7 @@ function Service.list_workers(cx: WindowCx, host: string, work_allowed: boolean,
 	for _, snap in ipairs(snapshots_for_host(cx, host)) do
 		local worker = workers[worker_key(host, snap.name)]
 		if (snap.scope == "personal" or work_allowed) and worker
-			and (not session or (worker.session == session and not worker.legacy and parent_for(cx, worker)
-				and pane_on_host(cx, worker.parent, host) and Service.bound_agent(cx, worker))) then
+			and (not session or Service.session_agent(cx, worker, host, session)) then
 			table.insert(visible, snap)
 			if snap.in_slot then visible_slot = snap.pane end
 		end
@@ -2825,7 +2884,7 @@ function Service.list(cx: WindowCx, req: Result, responder: Responder, session: 
 	end, function(message, later) responder.done({ ok = false, error = message }, later) end)
 end
 
-function Service.show_worker(cx: WindowCx, worker: Worker, req: Result, responder: Responder)
+function Service.show_worker(cx: WindowCx, worker: Worker, req: Result, responder: Responder, carly: CarlyOrigin?)
 	local function fail(message: string, later: WindowCx?)
 		responder.done({ ok = false, error = message }, later)
 	end
@@ -2839,9 +2898,10 @@ function Service.show_worker(cx: WindowCx, worker: Worker, req: Result, responde
 		end
 		authorize_recovery(later, worker, req.work_confirmed == true, function(ready)
 			if responder.current(ready) then
-				responder.done(worker_action(ready, worker, if req.focus_only then "focus" else "show", req), ready)
+				local anchor = if carly and not Service.has_layout_parent(ready, worker, host) then carly.pane else nil
+				responder.done(worker_action(ready, worker, if req.focus_only then "focus" else "show", req, anchor), ready)
 			end
-		end, fail)
+		end, fail, carly)
 	end, fail)
 end
 
@@ -3215,10 +3275,20 @@ if tern.carly and tern.carly.export then
 	local function carly(op: string, target: any, prompt: any, opts: any, cx: WindowCx, call: ExportCall)
 		local host = current_host(cx)
 		local session = cx.sessions:current().id
-		local focus = cx.session:focused()
-		local parent = parent_at(cx, focus)
+		local function caller(ready: WindowCx): number?
+			local focus = ready.session:focused()
+			local parent = parent_at(ready, focus)
+			local worker = worker_at(focus)
+			if worker and not Service.has_layout_parent(ready, worker, host) then
+				return if Service.session_agent(ready, worker, host, session) then worker.pane else nil
+			end
+			return parent
+		end
+		local parent = caller(cx)
 		local cwd = cwd_at(cx, parent)
 		local origin = parent and tab_at(cx, cx.session:tab_of(parent))
+		local notify_target = if op == "send" and parent and type(opts) == "table" and rawget(opts, "notify_parent") == true
+			then parent_target(cx, parent, host) else nil
 		local answered = false
 		local function fail(message: string)
 			if answered or call.cancelled then return end
@@ -3229,7 +3299,7 @@ if tern.carly and tern.carly.export then
 			if unloading or answered or call.cancelled then return false end
 			if not parent or not cwd or not origin or origin.session ~= session or ready.session:tab_of(parent) ~= origin.id
 				or not supported_host(host) or current_host(ready) ~= host
-				or ready.sessions:current().id ~= session or parent_at(ready, ready.session:focused()) ~= parent
+				or ready.sessions:current().id ~= session or caller(ready) ~= parent
 				or not pane_on_host(ready, parent, host) or cwd_at(ready, parent) ~= cwd then
 				fail("The active session or workspace changed")
 				return false
@@ -3276,12 +3346,12 @@ if tern.carly and tern.carly.export then
 					fail("Use slot or tab")
 					return
 				end
-				if not worker or worker.session ~= session or restoring[worker.pane] or worker.legacy then
+				if not worker or not parent or not Service.session_agent(ready, worker, host, session) then
 					fail("Unknown worker in this session")
 					return
 				end
 				req.tab, req.focus = opts == "tab" or opts == "child_tab", true
-				Service.show_worker(ready, worker, req, responder)
+				Service.show_worker(ready, worker, req, responder, { host = host, session = session, pane = parent })
 				return
 			end
 			if type(prompt) ~= "string" or not prompt:match("%S") or (opts ~= nil and type(opts) ~= "table") then
@@ -3302,9 +3372,13 @@ if tern.carly and tern.carly.export then
 				worker = workers[worker_key(host, req.name)]
 				if worker and worker.role ~= target then fail("Worker name is already in use") return end
 			end
+			if req.notify_parent and (not parent or not notify_target
+				or not same_parent(parent_target(ready, parent, host), notify_target)) then
+				fail("A live main session is required for notifications")
+				return
+			end
 			if worker then
-				if worker.session ~= session or worker.legacy or restoring[worker.pane] or not parent_for(ready, worker)
-					or (req.notify_parent and worker.parent ~= parent) then
+				if not Service.session_agent(ready, worker, host, session) or (req.notify_parent and worker.parent ~= parent) then
 					fail("Unknown worker in this session")
 					return
 				end
@@ -3315,9 +3389,10 @@ if tern.carly and tern.carly.export then
 				if req.readonly == nil then req.readonly = worker.readonly end
 				if req.no_subagents == nil then req.no_subagents = worker.no_subagents end
 			else
+				if worker_at(parent) then fail("Choose a workspace pane to start a worker") return end
 				req.name, req.role, req.new_worker = req.name or target, target, true
 			end
-			Service.send_task(ready, req, parent, { responder = responder })
+			Service.send_task(ready, req, parent, { responder = responder, carly_session = session })
 		end
 		tern.timer(0, function(ready)
 			if not ready then fail("Window unavailable") return end
@@ -3648,11 +3723,11 @@ build_main_delegation_prompt = function(
 			"- Include only verifiable observations (error messages, exit codes, test outcomes, concrete facts) and relevant file paths.",
 			"- End the brief with: `Analysis only. Do not edit, create, or delete files.`",
 		}, "\n")
-	elseif mode == "handoff" then
+	elseif mode == "handoff" or mode == "summarize" then
 		mode_guide = table.concat({
-			"- Mode: **Handoff (full context transfer)**.",
+			"- Write a self-contained summary of the task.",
 			"- Structure the brief with: `## Task`, `## Context & Current State`, `## Relevant files`, `## What was tried & ruled out`, `## Key decisions`, `## Acceptance criteria & Constraints`.",
-			"- Preserve concrete requirements, verified findings, and decisions from our conversation; omit conversational filler and avoid pasting large source code blocks.",
+			"- Be concise. Include verified findings, decisions, constraints and approaches already ruled out. Omit filler and large code blocks.",
 		}, "\n")
 	else
 		mode_guide = table.concat({
@@ -3702,6 +3777,30 @@ build_main_delegation_prompt = function(
 		table.insert(parts, "After running the command, briefly confirm the dispatched worker and end your turn.")
 	end
 	return table.concat(parts, "\n")
+end
+
+local function capture_context(cx: WindowCx, pane: number, done: (ProcessResult, WindowCx?) -> ())
+	local ok, messages = pcall(function() return cx.agents:transcript(pane, { last = 40 }) end)
+	if ok and messages then
+		local parts: { string } = {}
+		local remaining = 200 * 1024
+		for i = #messages, 1, -1 do
+			local message = messages[i]
+			if message.role ~= "user" and message.role ~= "assistant" then continue end
+			if type(message.text) ~= "string" or not message.text:match("%S") then continue end
+			remaining -= #message.role + #message.text + 4
+			if remaining < 0 then break end
+			table.insert(parts, 1, message.role .. ":\n" .. message.text)
+		end
+		if #parts > 0 then
+			run_host_python("local", "capture_tail.py", { "--snapshot-stdin" },
+				{ stdin = table.concat(parts, "\n\n"), timeout_ms = 2500 }, done)
+			return
+		end
+	end
+	run_host_python("local", "capture_tail.py", {
+		"--snapshot", tostring(pane), "--window", cx:window_key(), "--scrollback", "--surfaces",
+	}, { timeout_ms = 2500 }, done)
 end
 
 local function execute_modal_result(cx: WindowCx, res: Result, current: Modal)
@@ -3765,12 +3864,12 @@ local function execute_modal_result(cx: WindowCx, res: Result, current: Modal)
 	local preset = if type(res.preset) == "string" then res.preset else nil
 	local model = if type(res.model) == "string" then res.model else nil
 	local effort = if type(res.effort) == "string" and res.effort ~= "" then res.effort else "default"
-	local raw_ctx = res.context_mode
-	local context_mode = if raw_ctx == "brief" or raw_ctx == "handoff" or raw_ctx == "direct"
-		then tostring(raw_ctx)
-		elseif res.via_main == false then "direct"
-		else "brief"
+	local context_mode = context.normalize(res.context_mode, res.via_main)
 	local binding = parent_target(cx, parent, current.host_key)
+	if not binding and (context_mode ~= "off" or res.notify_parent == true) then
+		retry(tr("Main session unavailable. Choose Off and Panel only."), cx)
+		return
+	end
 	local notify_parent = res.notify_parent ~= false and binding ~= nil
 	local work_confirmed = catalog.guards_enabled == true and res.work_confirmed == true
 	local note = if type(res.note) == "string" then res.note else ""
@@ -3785,7 +3884,6 @@ local function execute_modal_result(cx: WindowCx, res: Result, current: Modal)
 		return
 	end
 
-	local placement = if warm_worker then warm_worker.placement else tostring(catalog.default_placement or "child_tab")
 	local target_family = if warm_worker then warm_worker.family else family
 	local request: Result = {
 		_host = current.host_key,
@@ -3796,7 +3894,7 @@ local function execute_modal_result(cx: WindowCx, res: Result, current: Modal)
 		cwd = cwd,
 		skill = nil,
 		work_confirmed = work_confirmed,
-		placement = Service.placement(placement),
+		placement = if warm_worker then nil else Service.placement(catalog.default_placement or "child_tab"),
 		preset = if warm_worker then warm_worker.preset_override elseif family == "omp" then preset else nil,
 		model = if warm_worker then warm_worker.model_override else model,
 		effort = if warm_worker then warm_worker.effort_override elseif effort ~= "default" then effort else nil,
@@ -3807,14 +3905,15 @@ local function execute_modal_result(cx: WindowCx, res: Result, current: Modal)
 		on_busy = if warm_worker then (if res.on_busy == "interrupt" then "interrupt" else "queue") else "reject",
 	}
 	local function target_is_current(next_cx: WindowCx): boolean
-		return modal == current and origin_is_current(next_cx)
+		return not unloading and modal == current and origin_is_current(next_cx)
+			and (not binding or same_parent(parent_target(next_cx, parent, current.host_key), binding))
 			and (warm_worker == nil or (worker_registered(warm_worker) and pane_on_host(next_cx, warm_worker.pane, current.host_key)))
 	end
 	local origin_changed = tr("Original session or selected worker changed")
 
-	if context_mode == "direct" then
+	if context_mode ~= "summarize" then
 		if not note:match("%S") then
-			retry(tr("Enter a task to send directly"), cx)
+			retry(tr("Enter a task above"), cx)
 			return
 		end
 		local supported = false
@@ -3841,7 +3940,7 @@ local function execute_modal_result(cx: WindowCx, res: Result, current: Modal)
 			retry(tr("Worker or skill name is too long or invalid"), cx)
 			return
 		end
-		Service.send_task(cx, request, parent, {
+		local options: DispatchOptions = {
 			targeted = true,
 			responder = {
 				current = function(later)
@@ -3855,14 +3954,25 @@ local function execute_modal_result(cx: WindowCx, res: Result, current: Modal)
 					if later and result.ok then accepted(later, request.focus ~= true) else current.submitting = nil end
 				end,
 			},
-		})
+		}
+		if context_mode == "off" or direct_prompt.is_goal_control(prompt) then
+			Service.send_task(cx, request, parent, options)
+			return
+		end
+		capture_context(cx, parent, function(result, later)
+			if not later then retry(origin_changed, nil) return end
+			if not options.responder.current(later) then return end
+			if result.status ~= 0 or #result.stdout > 16 * 1024 or not result.stdout:match("%S") then
+				retry(tr("Snapshot unavailable. Retry or choose Off to send just your task."), later)
+				return
+			end
+			options.snapshot = result.stdout
+			Service.send_task(later, request, parent, options)
+		end)
 		return
 	end
 
-	if not binding then
-		retry(tr("No active main agent in this pane. Use direct send."), cx)
-		return
-	end
+	assert(binding)
 	if not warm_worker then
 		local base = if family == "omp" and preset then preset else role
 		local name = derive_direct_name_and_title(base, note, request.skill)
@@ -3878,11 +3988,6 @@ local function execute_modal_result(cx: WindowCx, res: Result, current: Modal)
 			retry(origin_changed, ready_cx)
 			return
 		end
-		if not same_parent(parent_target(ready_cx, parent, current.host_key), binding) then
-			retry(tr("No active main agent in this pane. Use direct send."), ready_cx)
-			return
-		end
-
 		if warm_worker and not Service.matches_launch(ready_cx, warm_worker, decision) then
 			retry(tr("Worker authorization no longer matches"), ready_cx)
 			return
@@ -3891,9 +3996,8 @@ local function execute_modal_result(cx: WindowCx, res: Result, current: Modal)
 			retry(tr("Worker name is already in use"), ready_cx)
 			return
 		end
-		local mode = if context_mode == "brief" and request.readonly and not is_warm then "advisor" else context_mode
 		local label = if warm_worker then warm_worker.name else (model and short_model_label(model) or preset or target)
-		local prompt_msg = build_main_delegation_prompt(mode, request, decision, warm_worker, note)
+		local prompt_msg = build_main_delegation_prompt(context_mode, request, decision, warm_worker, note)
 		local enqueued = enqueue_parent_notice(ready_cx, {
 			kind = "delegation",
 			worker = label,
@@ -4437,13 +4541,13 @@ local function panel_workers(cx: WindowCx, root: number?, allow_work: boolean): 
 			end
 			preview = table.concat(lines, "\n")
 		end
-		local placement = worker.placement
+		local placement = observed_placement(cx, worker)
 		local label = if placement == "slot" or placement == "split" then "split"
 			elseif placement == "float" then "pip" elseif placement == "park" then "park" else "tab"
 		table.insert(rows, {
 			name = name, title = worker_display_name(name, worker.title), parent = worker.parent,
 			pane = worker.pane, cwd = worker.cwd, scope = worker.scope, placement = label,
-			in_slot = slot == worker.pane, legacy = worker.legacy, queued = queued, queue_preview = preview,
+			in_slot = placement == "slot", legacy = worker.legacy, queued = queued, queue_preview = preview,
 			guards_enabled = (host_runtime.info(worker_host_key(worker)) or {}).guards_enabled == true,
 			wait_prompt = if state and state.waiting and state.waiting.snippet and (worker.scope == "personal" or allow_work)
 				then tsp.clip_utf8_bytes(state.waiting.snippet, 420) else nil,
@@ -4515,7 +4619,7 @@ panel = live_panel.new({
 		if act == "tab" then
 			ui_worker_action(cx, worker, "focus", {})
 		elseif act == "slot" then
-			ui_worker_action(cx, worker, if slot == worker.pane then "hide" else "show", { focus = false })
+			ui_worker_action(cx, worker, if observed_placement(cx, worker) == "slot" then "hide" else "show", { focus = false })
 		elseif act == "interrupt" or act == "stop" or act == "clear_queue" or act == "retry" or act == "answer" then
 			ui_worker_action(cx, worker, act, {})
 		end
@@ -4546,9 +4650,7 @@ function Service.widget(locale: string)
 					card = {
 						{
 							id = "__controls__",
-							label = tr("Warm Workers"),
 							text = tr("No workers running"),
-							tone = "muted",
 							actions = {
 								{ id = "delegate", label = tr("+ New task") },
 							},
@@ -4565,16 +4667,15 @@ function Service.widget(locale: string)
 			local rows: { WidgetCardRow } = {
 				{
 					id = "__controls__",
-					label = tr("Controls"),
-					text = tostring(#snapshots) .. tr(" persistent workers") .. (if working > 0 then (" · " .. tostring(working) .. tr(" running")) else ""),
-					tone = if working > 0 then "accent" else "muted",
+					text = string.format(tr("%d total · %d active"), #snapshots, working),
 					actions = {
-						{ id = "main", label = tr("Main session") },
+						{ id = "main", label = tr("Main") },
 						{ id = "delegate", label = tr("+ Delegate") },
 						{ id = "tray", label = if panel.is_open(nil) then tr("Hide Live") else tr("Open Live") },
 					},
 				},
 			}
+			local guards = (host_runtime.info(snapshot_host or "local") or {}).guards_enabled
 			for _, worker in ipairs(snapshots) do
 				if #rows >= 32 then
 					break
@@ -4586,32 +4687,33 @@ function Service.widget(locale: string)
 				elseif is_busy then
 					actions = {
 						{ id = "slot", label = if worker.in_slot then tr("Collapse") else tr("Split") },
-						{ id = "interrupt", label = tr("Interrupt") },
+						{ id = "interrupt", label = tr("Cancel run") },
 						{ id = "stop", label = tr("Stop") },
 					}
 				else
 					actions = {
-						{ id = "tab", label = tr("Go to tab") },
+						{ id = "tab", label = tr("Jump") },
 						{ id = "slot", label = if worker.in_slot then tr("Collapse") else tr("Split") },
 						{ id = "stop", label = tr("Stop") },
 					}
 				end
 				local elapsed = worker_elapsed_label(worker)
 				local model_txt = if worker.model then short_model_label(worker.model) else worker.role
-				local parts = { tr(worker.state) }
+				local state = if worker.state == "waiting_input" then "Waiting" else worker.state:gsub("^%l", string.upper)
+				local parts = { tr(state) }
+				if guards then table.insert(parts, tr(worker.scope)) end
 				if elapsed ~= "" then
 					table.insert(parts, elapsed)
 				end
-				table.insert(parts, model_txt)
-				if (host_runtime.info(snapshot_host or "local") or {}).guards_enabled then table.insert(parts, tr(worker.scope)) end
+				table.insert(parts, short_text(model_txt, 22))
 				local tone = if worker.state == "working" then "accent"
 					elseif worker.state == "waiting_input" then "warn"
 					elseif worker.state == "exited" or worker.state == "legacy" then "error"
 					else "ok"
 				table.insert(rows, {
 					id = tostring(worker.pane),
-					label = worker_display_name(worker.name, worker.title),
-					text = short_text(table.concat(parts, " · "), 120),
+					label = short_text(worker_display_name(worker.name, worker.title), 24),
+					text = table.concat(parts, " · "),
 					href = if worker.state ~= "legacy" then ("tern-tern-delegate://jump/@" .. tostring(worker.pane)) else nil,
 					tone = tone,
 					actions = actions,
@@ -4688,7 +4790,7 @@ tern.on("widget_action", function(event: WidgetActionEvent, cx: WindowCx): boole
 		if event.act == "tab" then
 			ui_worker_action(cx, worker, "show", { tab = true, focus = true })
 		elseif event.act == "slot" then
-			ui_worker_action(cx, worker, if slot == worker.pane then "hide" else "show", { focus = false })
+			ui_worker_action(cx, worker, if observed_placement(cx, worker) == "slot" then "hide" else "show", { focus = false })
 		elseif event.act == "stop" or event.act == "interrupt" then
 			ui_worker_action(cx, worker, event.act, {})
 		end
@@ -4799,6 +4901,10 @@ end)
 
 tern.on("float_moved", function(event: FloatMovedEvent)
 	panel.float_moved(event)
+end)
+
+tern.on("split_resized", function(event: { tab: number, split: number, ratio: number }, cx: WindowCx)
+	panel.split_resized(cx, event.tab, event.split, event.ratio)
 end)
 
 tern.on("focus", function(event: FocusEvent, cx: WindowCx)
