@@ -1,22 +1,62 @@
 # tern-delegate
 
-Run persistent coding agents in Tern, send follow-ups by name, and watch
-their work without leaving your main conversation.
+Native multi-harness delegation and collaboration in Tern —
+delegate across **Codex, OMP, Pi, and ACP** warm workers right from your main
+session, send follow-ups by name, and track everything without leaving your
+conversation.
 
-- **Warm workers.** Keep a worker's session open between turns. Queue a
-  follow-up, answer a question, or retry a failed turn.
-- **Picker and Live Panel.** Choose a role, model, and workspace in the
-  picker. Track progress and pending decisions in the panel. Both support
-  English and Chinese.
-- **Single-slot split and subagent popouts.** Bring one worker into a shared
-  right split. Switch workers without adding splits. Opt into separate
-  panes for subagent activity.
-- **Agent-to-agent CLI.** A parent agent can dispatch a task and get a
-  completion notice. Scripts can wait for structured results. Carly can
-  call the plugin through optional exports.
+![Picker — Personal & Work profiles, live model catalogs, and Snapshot context](docs/assets/picker.png)
+
+- **Warm workers.** Keep a worker's session open between turns as a nested
+  child tab under your main session. Click to jump between workers and main,
+  queue a follow-up, answer a question, or retry a failed turn.
+- **Picker and Live Panel.** Choose Personal or Work profiles, pick from live
+  model catalogs, and pass an inline Snapshot without polluting your main
+  thread. Dock the Live Panel Right or Bottom with independent size memory.
+  Both UIs support English and Chinese.
+- **Single-slot split, status widget, and subagent popouts.** Cycle any worker
+  through one shared right split, control warm workers from the bottom-left
+  status bar widget (`✦`), and opt into separate panes for subagent activity.
+- **Agent-to-agent CLI and Carly integration.** A parent agent can dispatch a
+  task and receive an automatic completion notice. Ask Carly in a side block
+  to inspect live workers or send follow-ups via `tern.carly.export`.
 - **Python standard library core.** The core has no external Python
   dependencies. Individual adapters and config formats have their own
   requirements.
+
+## Screenshots
+
+### Rail sub-tabs & Live Panel
+
+Warm workers nest under your main session in the left Rail for one-click
+switching while the Live Panel streams activity and remembers Right/Bottom
+sizes independently.
+
+![Rail sub-tabs and Live Panel](docs/assets/live.png)
+
+### Single-slot split & automatic reply
+
+Inspect any worker in one shared right split pane without cluttering your
+layout, while finished turns post structured receipts back to your main thread.
+
+![Single-slot right split and automatic reply](docs/assets/split.png)
+
+### Status bar widget
+
+Hover `✦` in the status bar to Jump, Split, Hide Live, or Stop any warm worker
+on the spot.
+
+![Status bar Warm Workers popover](docs/assets/widget.png)
+
+### Carly side block integration
+
+Ask Carly directly in a side block to inspect live warm workers or trigger
+delegations through the same host policy via `tern.carly.export`.
+
+![Carly side block reading live warm workers](docs/assets/carly.png)
+
+> Want the 56-second walkthrough video? Download `tern-delegate-demo.mp4` from
+> the [v1.0.0 release](https://github.com/puppyapple/tern-delegate/releases/tag/v1.0.0).
 
 ## Quick start
 
@@ -26,13 +66,13 @@ trusted `codex`, `pi`, and `omp` executables on `PATH`. OMP needs PyYAML.
 Use Python 3.11+ for built-in TOML support, or install `tomli` on Python 3.10.
 JSON configuration uses the standard library.
 
-Choose **one** install method. Replace `<owner>` with the repository owner.
-Review the source before installing. Tern loads plugin code as your user.
+Choose **one** install method. Review the source before installing. Tern loads
+plugin code as your user.
 
 ### Install the plugin through Tern
 
 ```sh
-tern plugin install github.com/<owner>/tern-delegate
+tern plugin install github.com/puppyapple/tern-delegate
 tern plugin list
 ```
 
@@ -52,7 +92,7 @@ the CLI under `~/.local/bin`. The optional skill goes under
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Use `--source github.com/<owner>/tern-delegate` for a GitHub source or
+Use `--source github.com/puppyapple/tern-delegate` for a GitHub source or
 `--source /path/to/checkout` for another local directory. For development,
 `./install.sh --link` runs `tern plugin link` on the checkout. Keep that
 directory in place. Use `--prefix DIR` to select the CLI directory.
