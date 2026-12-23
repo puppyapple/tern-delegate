@@ -1,0 +1,757 @@
+#!/usr/bin/env python3
+"""CLI client for Tern's native warm-worker delegation plugin."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import importlib.util
+import subprocess
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import stat
+import sys
+import time
+
+
+sys.dont_write_bytecode = True
+
+
+def _ensure_python() -> None:
+    if os.environ.get("TERN_DELEGATE_REEXEC"):
+        return
+    if sys.version_info >= (3, 11) or (
+        sys.version_info >= (3, 10) and importlib.util.find_spec("tomli") is not None
+    ):
+        return
+    current = os.path.realpath(sys.executable)
+    candidates = []
+    if explicit := os.environ.get("TERN_DELEGATE_PYTHON"):
+        candidates.append(explicit)
+    candidates.extend([
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+        *(shutil.which(f"python3.{minor}") for minor in (14, 13, 12, 11, 10)),
+        "/usr/bin/python3",
+    ])
+    seen = {current}
+    fallback = None
+    for raw in candidates:
+        if not raw or not os.access(raw, os.X_OK):
+            continue
+        real = os.path.realpath(raw)
+        if real in seen:
+            continue
+        seen.add(real)
+        try:
+            probe = subprocess.run(
+                [raw, "-c", "import sys; print(sys.version_info[0], sys.version_info[1])"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            if probe.returncode != 0:
+                continue
+            parts = probe.stdout.strip().split()
+            ver = (int(parts[0]), int(parts[1]))
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+            continue
+        if ver >= (3, 11):
+            os.environ["TERN_DELEGATE_REEXEC"] = "1"
+            os.execv(raw, [raw, "-B", *sys.argv])
+        if ver >= (3, 10) and fallback is None:
+            fallback = raw
+    if fallback is not None and sys.version_info < (3, 10):
+        os.environ["TERN_DELEGATE_REEXEC"] = "1"
+        os.execv(fallback, [fallback, "-B", *sys.argv])
+
+
+_ensure_python()
+
+
+def plugin_candidates():
+    if explicit := os.environ.get("TERN_DELEGATE_PLUGIN_DIR"):
+        yield Path(explicit).expanduser()
+    roots = []
+    try:
+        query = subprocess.run(["tern", "plugin", "dir"], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=3)
+        result = query.stdout.strip()
+        if query.returncode == 0 and result and result.isprintable() and os.path.isabs(result):
+            roots.append(Path(result))
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        pass
+    roots.extend([Path.home() / "Library/Application Support/Tern/plugins",
+                  Path.home() / ".config/tern/plugins"])
+    for root in dict.fromkeys(roots):
+        pointer = root / "tern-delegate.path"
+        try:
+            with os.fdopen(os.open(pointer, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW),
+                           encoding="utf-8") as file:
+                info = os.fstat(file.fileno())
+                if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o022:
+                    target = file.read(4097).strip()
+                    if target and target.isprintable() and len(target) <= 4096:
+                        yield root / Path(target).expanduser()
+        except (OSError, UnicodeError, RuntimeError):
+            pass
+        yield root / "tern-delegate"
+    yield Path(__file__).resolve().parent.parent
+
+
+def resolve_plugin() -> Path:
+    for candidate in plugin_candidates():
+        try:
+            if not candidate.is_absolute():
+                continue
+            directory = candidate.resolve(strict=True)
+            if (directory / "plugin.toml").is_file() and (directory / "py/delegate_transport.py").is_file():
+                return directory
+        except (OSError, RuntimeError):
+            continue
+    sys.exit("Tern delegate plugin not found. Set TERN_DELEGATE_PLUGIN_DIR to the plugin root.")
+
+
+PLUGIN_DIR = resolve_plugin()
+sys.path.insert(0, str(PLUGIN_DIR / "py"))
+
+from delegate_transport import (  # noqa: E402
+    FRAME_TIMEOUT_SECONDS,
+    MAX_FRAME_BYTES,
+    MAX_WAIT_SECONDS,
+    decode_message,
+    encode_message,
+    private_runtime_dir,
+    read_frame,
+    remaining,
+    require_local_peer,
+    socket_path,
+)
+from config_loader import TOKEN, load_config  # noqa: E402
+from drivers import CODEX_EFFORTS, EFFORTS, omp  # noqa: E402
+from policy import role_info  # noqa: E402
+
+DEFAULT_TIMEOUT = 900
+BRIDGE_MARGIN = 15
+SHORT_REQUEST_TIMEOUT = 30
+CLI_MARGIN = 5
+PROTOCOL = 2
+
+
+class ClientError(ValueError):
+    def __init__(self, message: str, response: dict | None = None):
+        super().__init__(message)
+        self.response = response
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    path: Path
+    identity: tuple[int, int]
+
+    def call(self, payload: dict, *, bridge_timeout: int = SHORT_REQUEST_TIMEOUT) -> dict:
+        deadline = time.monotonic() + bridge_timeout + CLI_MARGIN
+        frame = encode_message(dict(payload, bridge_timeout_sec=bridge_timeout))
+        if socket_identity(self.path) != self.identity:
+            raise ClientError(f"Tern bridge changed during this command: {self.path}")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(min(FRAME_TIMEOUT_SECONDS, remaining(deadline)))
+            conn.connect(str(self.path))
+            require_local_peer(conn)
+            if socket_identity(self.path) != self.identity:
+                raise ClientError(f"Tern bridge changed during this command: {self.path}")
+            conn.settimeout(min(FRAME_TIMEOUT_SECONDS, remaining(deadline)))
+            conn.sendall(frame)
+            return decode_message(read_frame(conn, deadline))
+
+
+def socket_identity(path: Path) -> tuple[int, int]:
+    info = path.lstat()
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
+        raise ClientError(f"Tern bridge must be a Unix socket owned by you with mode 0600: {path}")
+    return info.st_dev, info.st_ino
+
+
+def resolve_socket(explicit: str | None, runtime_dir: Path | None = None) -> Endpoint:
+    if explicit:
+        requested = Path(explicit).expanduser().absolute()
+        path = private_runtime_dir(requested.parent) / requested.name
+    else:
+        runtime = private_runtime_dir(runtime_dir)
+        window_key = os.environ.get("TERN_WINDOW_KEY")
+        if window_key is not None:
+            path = socket_path(window_key, runtime)
+        else:
+            paths = []
+            for candidate in sorted(runtime.glob("bridge*.sock")):
+                if candidate.name != "bridge.sock":
+                    key = candidate.name.removeprefix("bridge-").removesuffix(".sock")
+                    if not key or candidate != socket_path(key, runtime):
+                        continue
+                socket_identity(candidate)
+                paths.append(candidate)
+            if len(paths) != 1:
+                raise ClientError(
+                    f"Found {len(paths)} Tern window sockets in {runtime}. "
+                    "Run inside the intended Tern window or specify --socket."
+                )
+            path = paths[0]
+    try:
+        identity = socket_identity(path)
+    except FileNotFoundError:
+        raise ClientError(f"Tern bridge socket not found: {path}") from None
+    return Endpoint(path, identity)
+
+
+def check_response(response: dict) -> dict:
+    if response.get("ok") is not True:
+        raise ClientError(str(response.get("error", "Tern bridge returned an unsuccessful response")), response)
+    return response
+
+
+def context_fields(args: argparse.Namespace) -> dict:
+    scope = getattr(args, "scope", None)
+    cwd = Path(getattr(args, "cwd", None) or os.getcwd()).expanduser().absolute()
+    out: dict = {"cwd": str(cwd), "work_confirmed": scope == "work"}
+    if scope == "personal":
+        out["personal_only"] = True
+    pane = os.environ.get("TERN_PANE", "")
+    if re.fullmatch(r"[1-9][0-9]{0,15}", pane) and int(pane) < 2**53:
+        out["parent_pane"] = int(pane)
+    return out
+
+
+def cmd_roles(args: argparse.Namespace, cfg: dict) -> None:
+    roles = cfg.get("roles", {})
+    try:
+        presets_map = omp.presets(cfg)
+    except (ValueError, OSError, RuntimeError) as error:
+        print(f"OMP presets unavailable: {error}", file=sys.stderr)
+        presets_map = {}
+    presets = {}
+    for name, body in sorted(presets_map.items()):
+        if not isinstance(body, dict):
+            continue
+        try:
+            scope = omp.preset_scope(cfg["guards"], name, body)
+        except ValueError:
+            continue
+        if not args.scope or scope == args.scope:
+            presets[name] = (body, scope)
+    items = []
+    for role_id, role in roles.items():
+        if args.scope and role["scope"] != args.scope:
+            continue
+        items.append(role_info(role_id, role))
+    if args.json:
+        print(json.dumps({"roles": items, "omp_presets": list(presets)}, ensure_ascii=False, indent=2))
+        return
+    print("Configured Warm Worker Roles:")
+    for item in items:
+        badge = f"[{item['scope'].upper()}]"
+        print(f"  - {item['id']:<16} {badge:<12} {item['label']} {item['notes']}")
+    if presets:
+        print("\nAvailable OMP Presets (pass as target directly or via --preset):")
+        for pname, (body, scope) in presets.items():
+            mroles = body.get("modelRoles")
+            if not isinstance(mroles, dict):
+                mroles = {}
+            d_m = str(mroles.get("default") or "").split(":", 1)[0].split("/")[-1]
+            p_m = str(mroles.get("plan") or "").split(":", 1)[0].split("/")[-1]
+            t_m = str(mroles.get("task") or "").split(":", 1)[0].split("/")[-1]
+            th = body.get("defaultThinkingLevel") or "-"
+            scope_tag = "[PERSONAL]" if scope == "personal" else "[WORK ONLY]"
+            print(f"  - {pname:<24} {scope_tag:<12} default={d_m} | plan={p_m} | task={t_m} (thinking={th})")
+
+
+def derive_semantic_title(prompt: str, max_chars: int = 18) -> str | None:
+    lines = [ln.strip() for ln in prompt.splitlines() if ln.strip()]
+    chosen = ""
+    for idx, ln in enumerate(lines):
+        if re.match(r"^#+\s*(task|任务|目标)\b", ln, re.I) and idx + 1 < len(lines):
+            chosen = lines[idx + 1]
+            break
+    if not chosen and lines:
+        chosen = lines[0]
+    chosen = re.sub(r"^[#*>\-\d.\s`]+", "", chosen).strip()
+    chosen = re.sub(r"\s+", " ", chosen)
+    if not chosen:
+        return None
+    return (chosen[:max_chars] + "…") if len(chosen) > max_chars else chosen
+
+
+def cmd_ls(args: argparse.Namespace, endpoint: Endpoint) -> None:
+    response = check_response(endpoint.call({"op": "ls", **context_fields(args)}))
+    if args.json:
+        print(json.dumps(response, ensure_ascii=False, indent=2))
+        return
+    workers = response.get("workers", [])
+    if not workers:
+        print("No active warm workers.")
+        return
+    for worker in workers:
+        position = "parked" if worker.get("parked") else ("slot" if worker.get("in_slot") else "tab")
+        skill = f" skill={worker['skill']}" if worker.get("skill") else ""
+        title = f" title={worker['title']!r}" if worker.get("title") else ""
+        queue = f" queue={worker['queue_len']}" if worker.get("queue_len") else ""
+        print(
+            f"  {worker['name']:<24} role={worker['role']:<14} state={worker['state']:<13} "
+            f"{position:<7} scope={worker['scope']:<8} pane={worker['pane']}{skill}{title}{queue} cwd={worker['cwd']}"
+        )
+
+
+def target_role(args: argparse.Namespace, cfg: dict) -> tuple[str, dict | None, str | None]:
+    roles = cfg["roles"]
+    if args.target in roles:
+        return args.target, roles[args.target], None
+    try:
+        preset = omp.presets(cfg).get(args.target)
+    except (OSError, RuntimeError, ValueError):
+        preset = None
+    if not isinstance(preset, dict):
+        return args.target, None, None
+    if args.preset and args.preset != args.target:
+        raise ClientError("The target OMP preset conflicts with --preset")
+    scope = omp.preset_scope(cfg["guards"], args.target, preset)
+    candidates = [(name, role) for name, role in roles.items() if role["driver"] == "omp"]
+    exact = [pair for pair in candidates if pair[1].get("omp_preset") == args.target]
+    scoped = [pair for pair in candidates if pair[1]["scope"] == scope]
+    for group in (exact, scoped, candidates):
+        if len(group) == 1:
+            name, role = group[0]
+            return name, role, args.target
+    raise ClientError("Ambiguous OMP preset. Specify the role ID and --preset.")
+
+
+def send_payload(args: argparse.Namespace, cfg: dict, endpoint: Endpoint) -> dict:
+    roles = cfg["roles"]
+    role_id, role, inferred_preset = target_role(args, cfg)
+    fields = context_fields(args)
+    skill = args.skill.lstrip("/$").removeprefix("skill:") if args.skill else None
+    if skill is not None and not TOKEN.fullmatch(skill):
+        raise ClientError("Invalid forwarded skill name")
+
+    if role is None:
+        if args.name and args.name != args.target:
+            raise ClientError("--name requires a role or OMP preset as the target")
+        name = args.target
+    elif args.name:
+        name = args.name
+    elif inferred_preset:
+        name = f"{inferred_preset}-{skill}" if skill else inferred_preset
+    elif skill:
+        name = f"{role_id}-{skill}"
+    elif args.preset and args.preset != role.get("omp_preset"):
+        name = f"{role_id}-{args.preset}"
+    else:
+        name = role_id
+    if not TOKEN.fullmatch(name) or len(name) > 64:
+        raise ClientError("Worker name must be an ASCII slug of at most 64 characters. Use --name to shorten it.")
+
+    listing = check_response(endpoint.call({"op": "ls", **fields}))
+    existing = next((row for row in listing.get("workers", []) if row["name"] == name), {})
+    if role is None:
+        role_id = existing.get("role")
+        role = roles.get(role_id)
+        if role is None:
+            raise ClientError(
+                f"Unknown role, OMP preset, or accessible worker '{args.target}'. "
+                f"Configured roles: {', '.join(sorted(roles))}"
+            )
+    if existing.get("role") != role_id:
+        existing = {}
+
+    preset = args.preset or inferred_preset or existing.get("preset_override")
+    model = args.model or existing.get("model_override")
+    effort = args.effort or existing.get("effort_override")
+    readonly = args.readonly if args.readonly is not None else existing.get("readonly", False)
+    no_subagents = args.no_subagents if args.no_subagents is not None else existing.get("no_subagents", False)
+
+    prompt = args.prompt
+    if prompt == "-":
+        raw = sys.stdin.buffer.read(MAX_FRAME_BYTES)
+        if len(raw) >= MAX_FRAME_BYTES:
+            raise ClientError("Prompt exceeds the Tern bridge frame limit")
+        prompt = raw.decode("utf-8")
+    if not prompt.strip():
+        raise ClientError("Prompt must contain text")
+
+    title = args.title or existing.get("title") or derive_semantic_title(prompt)
+    payload = {
+        "op": "send", "name": name, "role": role_id, "prompt": prompt, "title": title,
+        "worker_pane": args.worker_pane,
+        "preset": preset, "model": model, "effort": effort, "readonly": readonly, "no_subagents": no_subagents,
+        "placement": args.placement or existing.get("placement") or cfg["defaults"]["placement"],
+        "fresh": args.fresh, "focus": args.focus, "wait": args.wait and not args.notify_parent,
+        "notify_parent": bool(args.notify_parent), "timeout_ms": args.timeout * 1000,
+        "skill": skill, "on_busy": args.on_busy,
+        **fields,
+    }
+    if args.return_on_waiting and args.wait and not args.notify_parent:
+        payload["return_on_waiting"] = True
+    if args.goal:
+        payload["goal"] = True
+    return {key: value for key, value in payload.items() if value is not None}
+
+
+def print_turn(response: dict, fallback: str, *, raw_lines: bool = False) -> None:
+    lines = response.get("lines") or []
+    if raw_lines or lines and not response.get("last_message"):
+        print("\n".join(lines) if lines else fallback)
+    else:
+        print(response.get("last_message") or fallback)
+
+
+def print_waiting(response: dict) -> None:
+    name, pane, turn_id = response["name"], response["pane"], response["turn_id"]
+    print(f"[WAITING_INPUT] Worker '{name}' (pane={pane}, turn={turn_id}) is waiting for input/approval:")
+    print(response["snippet"])
+    print(response["hint"])
+    print(f"Resume waiting after answering: tern-delegate wait {name} --turn-id {turn_id} --return-on-waiting")
+
+
+def delegate_main_payload(args: argparse.Namespace, cfg: dict, endpoint: Endpoint) -> dict:
+    roles = cfg["roles"]
+    role_id, role, inferred_preset = target_role(args, cfg)
+    fields = context_fields(args)
+    skill = args.skill.lstrip("/$").removeprefix("skill:") if args.skill else None
+    if skill is not None and not TOKEN.fullmatch(skill):
+        raise ClientError("Invalid forwarded skill name")
+
+    is_warm = False
+    name: str | None = None
+    existing: dict = {}
+    if role is None:
+        listing = check_response(endpoint.call({"op": "ls", **fields}))
+        existing = next((row for row in listing.get("workers", []) if row["name"] == args.target), {})
+        role_id = existing.get("role")
+        role = roles.get(role_id)
+        if role is None:
+            raise ClientError(
+                f"Unknown role, OMP preset, or accessible worker '{args.target}'. "
+                f"Configured roles: {', '.join(sorted(roles))}"
+            )
+        is_warm = True
+        name = args.target
+
+    note = ""
+    if args.prompt == "-":
+        raw = sys.stdin.buffer.read(MAX_FRAME_BYTES)
+        if len(raw) >= MAX_FRAME_BYTES:
+            raise ClientError("Prompt exceeds the Tern bridge frame limit")
+        note = raw.decode("utf-8")
+    elif args.prompt is not None:
+        note = args.prompt
+
+    preset = args.preset or inferred_preset or existing.get("preset_override")
+    model = args.model or existing.get("model_override")
+    effort = args.effort or existing.get("effort_override")
+    readonly = args.readonly if args.readonly is not None else existing.get("readonly", False)
+    no_subagents = args.no_subagents if args.no_subagents is not None else existing.get("no_subagents", False)
+    payload = {
+        "op": "delegate_main",
+        "context_mode": args.via_main,
+        "is_warm": is_warm,
+        "worker_pane": existing.get("pane"),
+        "name": name,
+        "role": role_id,
+        "family": role["driver"],
+        "note": note,
+        "preset": preset,
+        "model": model,
+        "effort": effort,
+        "readonly": readonly,
+        "no_subagents": no_subagents,
+        "placement": args.placement or existing.get("placement") or cfg["defaults"]["placement"],
+        "notify_parent": bool(args.notify_parent),
+        "skill": skill,
+        "on_busy": args.on_busy,
+        **fields,
+    }
+    if args.goal:
+        payload["goal"] = True
+    return {key: value for key, value in payload.items() if value is not None}
+
+
+def cmd_send(args: argparse.Namespace, cfg: dict, endpoint: Endpoint) -> None:
+    if args.clear_queue:
+        if not TOKEN.fullmatch(args.target) or len(args.target) > 64:
+            raise ClientError("--clear-queue requires a valid warm worker name")
+        response = check_response(endpoint.call({
+            "op": "clear_queue", "name": args.target, **context_fields(args),
+        }))
+        if args.json:
+            print(json.dumps(response, ensure_ascii=False, indent=2))
+        else:
+            print(f"Cleared {response['cleared']} pending messages for '{args.target}'.")
+        return
+    if args.via_main:
+        payload = delegate_main_payload(args, cfg, endpoint)
+        response = check_response(endpoint.call(payload, bridge_timeout=SHORT_REQUEST_TIMEOUT))
+        if args.json:
+            print(json.dumps(response, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"Queued {response.get('mode', args.via_main)} delegation for '{response.get('worker', args.target)}' "
+                f"on main agent pane={response.get('parent')} (state={response.get('parent_state')})."
+            )
+        return
+    payload = send_payload(args, cfg, endpoint)
+    timeout = args.timeout + BRIDGE_MARGIN if (args.wait and not args.notify_parent) else SHORT_REQUEST_TIMEOUT
+    response = check_response(endpoint.call(payload, bridge_timeout=timeout))
+    if args.json:
+        print(json.dumps(response, ensure_ascii=False, indent=2))
+    elif response.get("waiting_input") is True:
+        print_waiting(response)
+    elif response.get("queued"):
+        print(f"Queued for '{payload['name']}' (pending={response['queue_len']}).")
+    elif response.get("interrupting"):
+        print(f"Interrupting '{payload['name']}'. The replacement will be sent when it is idle.")
+    elif args.wait and not args.notify_parent:
+        if payload["readonly"] and response.get("readonly_enforced") is False:
+            print("This runtime received read-only instructions without tool restrictions.", file=sys.stderr)
+        print_turn(response, f"[Worker '{payload['name']}' finished (pane={response.get('pane')})]")
+    else:
+        action = "Reused warm worker" if response.get("reused") else "Started warm worker"
+        note = ""
+        if response.get("notify_parent"):
+            note += " Will notify parent pane automatically on finish (zero timeout; you may end your turn now)."
+        if payload["readonly"] and response.get("readonly_enforced") is False:
+            note += " Read-only instructions are prompt-only for this runtime."
+        print(
+            f"{action} '{payload['name']}' (role={payload['role']}, scope={response.get('scope')}, "
+            f"pane={response.get('pane')}, placement={payload['placement']}, turn={response.get('turn_id')}).{note}"
+        )
+
+
+def cmd_simple(args: argparse.Namespace, endpoint: Endpoint) -> None:
+    op = "panel" if args.cmd == "tray" else args.cmd
+    payload = {"op": op, **context_fields(args)}
+    for field in ("name", "mode", "tab", "all", "lines", "focus", "turn_id",
+                  "choices", "question", "other", "approve", "deny", "cancel"):
+        value = getattr(args, field, None)
+        if value is not None:
+            payload[field] = value
+    raw_lines = op == "read" and args.lines is not None
+    if raw_lines:
+        payload["raw_lines"] = True
+    timeout = SHORT_REQUEST_TIMEOUT
+    waiting = op == "wait" or (op == "retry" and args.wait)
+    if op in ("wait", "retry"):
+        payload["timeout_ms"] = args.timeout * 1000
+        if args.return_on_waiting:
+            payload["return_on_waiting"] = True
+    if op == "retry":
+        payload.update(wait=args.wait, notify_parent=args.notify_parent)
+    if waiting:
+        timeout = args.timeout + BRIDGE_MARGIN
+    response = check_response(endpoint.call(payload, bridge_timeout=timeout))
+    if args.json or (not waiting and op != "read"):
+        print(json.dumps(response, ensure_ascii=False, indent=2 if args.json else None))
+    elif waiting and response.get("waiting_input") is True:
+        print_waiting(response)
+    else:
+        print_turn(response, f"[{op}: state={response.get('state', 'done')}, pane={response.get('pane')}]", raw_lines=raw_lines)
+
+
+def bounded_int(maximum: int):
+    def parse(value: str) -> int:
+        number = int(value)
+        if not 1 <= number <= maximum:
+            raise argparse.ArgumentTypeError(f"must be between 1 and {maximum}")
+        return number
+    return parse
+
+
+def add_context_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--cwd", help="Task directory (default: current directory)")
+    parser.add_argument("--scope", choices=["personal", "work"], help="Confirm work or explicitly use personal scope")
+
+
+def add_completion_options(parser: argparse.ArgumentParser) -> None:
+    waiting = parser.add_mutually_exclusive_group()
+    waiting.add_argument("--wait", action="store_true", help="Wait synchronously for this turn's completion")
+    waiting.add_argument("--notify-parent", action="store_true",
+                         help="Return immediately and send the result to the parent pane when the worker finishes")
+
+
+def add_answer_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("choices", nargs="*", metavar="CHOICE", type=bounded_int(1000),
+                        help="1-based choices, in question order")
+    parser.add_argument("name", metavar="NAME")
+    parser.add_argument("--question", type=bounded_int(1000), metavar="N", help="Select a 1-based question")
+    parser.add_argument("--other", metavar="TEXT", help="Submit a free-text answer")
+    decisions = parser.add_mutually_exclusive_group()
+    for decision in ("approve", "deny", "cancel"):
+        decisions.add_argument(f"--{decision}", action="store_true")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="tern-delegate", description="Tern native warm-worker delegation CLI")
+    parser.add_argument("--socket", help="Select a specific Tern window's bridge socket")
+    commands = parser.add_subparsers(dest="cmd", required=True)
+    help_text = {
+        "roles": "List configured worker roles and OMP presets",
+        "ping": "Check the selected Tern window's bridge",
+        "pick": "Open Tern's native worker picker",
+        "ls": "List accessible warm workers",
+        "send": "Start or reuse a warm worker and send a prompt",
+        "wait": "Wait for a worker's current or specified turn",
+        "read": "Read the latest assistant message or pane lines",
+        "show": "Show a warm worker in the right split or its child tab",
+        "hide": "Return a worker from the split to its child tab",
+        "panel": "Show, hide, or toggle the Delegate Live Panel",
+        "popouts": "Toggle subagent panes or cycle the window's capacity",
+        "answer": "Answer an active question or approval on a worker",
+        "retry": "Retry a faulted turn on its warm worker",
+        "tree": "Expand, collapse, or toggle worker child tabs",
+        "park": "Park a worker in the background",
+        "float": "Float a worker over the current pane",
+        "interrupt": "Interrupt a worker's current turn",
+        "stop": "Stop one or all accessible warm workers",
+    }
+    sub = {
+        cmd: commands.add_parser(cmd, help=description, aliases=["tray"] if cmd == "panel" else [])
+        for cmd, description in help_text.items()
+    }
+    for cmd, entry in sub.items():
+        entry.add_argument("--json", action="store_true")
+        if cmd not in ("ping", "roles", "panel", "popouts", "tree"):
+            add_context_options(entry)
+
+    sub["roles"].add_argument("--scope", choices=["personal", "work"])
+    send = sub["send"]
+    send.add_argument("target", help="Role ID, OMP preset name, or accessible warm worker name")
+    send.add_argument("prompt", nargs="?", help="Prompt text, or '-' to read from stdin")
+    send.add_argument("--on-busy", choices=["reject", "queue", "interrupt"], default="reject",
+                      help="How to handle a busy warm worker (default: reject)")
+    send.add_argument("--clear-queue", action="store_true",
+                      help="Discard pending messages for the named worker without sending a prompt")
+    send.add_argument("--name", help="Semantic ASCII worker slug (e.g. codex-auth-review)")
+    send.add_argument("--worker-pane", type=bounded_int(2**53 - 1),
+                      help="Require the existing worker to still occupy this pane")
+    send.add_argument("--title", help="Concise semantic label shown on sub-tabs and the Live Panel (e.g. Review login flow)")
+    send.add_argument("--preset", help="OMP preset override (e.g. review)")
+    send.add_argument("--model", help="Model override (Codex slug or canonical OMP/Pi route)")
+    send.add_argument("--effort", choices=["default", *sorted(EFFORTS | CODEX_EFFORTS)],
+                      help="Dynamic reasoning/thinking effort override")
+    send.add_argument("--skill", help="Forward a worker skill")
+    send.add_argument("--placement", choices=["child_tab", "right_slot", "parked", "slot", "park", "split", "float", "tab"])
+    send.add_argument("--readonly", action=argparse.BooleanOptionalAction, default=None,
+                      help="Request read-only tools where supported")
+    agents = send.add_mutually_exclusive_group()
+    agents.add_argument("--no-subagents", dest="no_subagents", action="store_true", default=None,
+                        help="Disable nested agents for supported roles")
+    agents.add_argument("--allow-subagents", dest="no_subagents", action="store_false",
+                        help="Allow nested agents when replacing a restricted worker")
+    send.add_argument("--goal", action="store_true", help="Start the task in goal mode")
+    send.add_argument("--via-main", choices=["brief", "handoff"],
+                      help="Ask the active main agent to refine/handoff context and dispatch the worker")
+    send.add_argument("--fresh", action="store_true", help="Replace an idle worker with the same name")
+    send.add_argument("--focus", action="store_true", help="Focus the worker pane")
+    add_completion_options(send)
+    add_completion_options(sub["retry"])
+    add_answer_options(sub["answer"])
+    for cmd in ("send", "wait", "retry"):
+        sub[cmd].add_argument("--return-on-waiting", action="store_true",
+                              help="Return early when the worker enters waiting_input for a question or approval")
+        sub[cmd].add_argument("--timeout", type=bounded_int(MAX_WAIT_SECONDS - BRIDGE_MARGIN),
+                              default=DEFAULT_TIMEOUT, help=f"Wait time in seconds (default: {DEFAULT_TIMEOUT})")
+    sub["wait"].add_argument("--turn-id", help="Wait for the turn returned by send --json")
+    sub["read"].add_argument("--lines", type=bounded_int(1000), help="Read this many raw pane lines")
+    for cmd in ("wait", "read", "show", "float", "interrupt", "retry"):
+        sub[cmd].add_argument("name")
+    for cmd in ("hide", "park", "stop"):
+        sub[cmd].add_argument("name", nargs="?", default="--all" if cmd != "stop" else "")
+        sub[cmd].add_argument("--all", action="store_true")
+    sub["show"].add_argument("--tab", action="store_true", help="Open the child tab")
+    sub["show"].add_argument("--no-focus", dest="focus", action="store_false", default=True)
+    sub["float"].add_argument("--focus", action="store_true")
+    sub["panel"].add_argument("mode", nargs="?", choices=["show", "hide", "toggle", "pip", "dock", "bottom", "right", "auto"], default="toggle")
+    sub["popouts"].add_argument("mode", nargs="?", choices=["on", "off", "toggle", "limit"], default="toggle")
+    sub["tree"].add_argument("mode", nargs="?", choices=["expand", "collapse", "toggle"], default="toggle")
+    return parser
+
+
+def parse_args(argv=None) -> argparse.Namespace:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # argparse cannot intermix a variable number of positionals with flags inside a subparser.
+    # Parse the answer grammar directly so options can appear between CHOICE and NAME.
+    offset = 0
+    socket_path_arg = None
+    if argv[:1] == ["--socket"] and len(argv) >= 2:
+        socket_path_arg, offset = argv[1], 2
+    elif argv and argv[0].startswith("--socket="):
+        socket_path_arg, offset = argv[0].partition("=")[2], 1
+    if argv[offset:offset + 1] == ["answer"]:
+        parser = argparse.ArgumentParser(prog="tern-delegate answer", description="Answer an active worker prompt")
+        parser.set_defaults(cmd="answer", socket=socket_path_arg)
+        add_answer_options(parser)
+        add_context_options(parser)
+        parser.add_argument("--json", action="store_true")
+        args = parser.parse_intermixed_args(argv[offset + 1:])
+        decision = args.approve or args.deny or args.cancel
+        if args.other is not None and not args.other.strip():
+            parser.error("--other must contain text")
+        if decision and (args.choices or args.other is not None or args.question is not None):
+            parser.error("approval decisions cannot be combined with choices, --other or --question")
+        if not decision and not args.choices and args.other is None:
+            parser.error("provide a choice, --other, --approve, --deny, or --cancel")
+        return args
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.cmd in ("send", "retry") and args.return_on_waiting and not args.wait:
+        parser.error("--return-on-waiting requires --wait")
+    if args.cmd == "send":
+        if args.worker_pane is not None and (args.fresh or args.via_main or args.clear_queue):
+            parser.error("--worker-pane requires a direct send to an existing worker")
+        if args.clear_queue:
+            if args.prompt is not None or args.wait or args.notify_parent or args.on_busy != "reject" or args.goal or args.via_main:
+                parser.error("--clear-queue is a separate action and takes no prompt, completion flag, busy mode, --goal, or --via-main")
+        elif args.via_main:
+            if args.name or args.fresh or args.focus:
+                parser.error("--via-main cannot be combined with --name, --fresh or --focus")
+            if args.wait:
+                parser.error("--via-main cannot be combined with --wait")
+        elif args.prompt is None:
+            parser.error("send requires a prompt or --clear-queue")
+        elif args.wait and args.on_busy != "reject":
+            parser.error("--wait requires --on-busy reject. Use --notify-parent for queued sends")
+    return args
+
+
+def main() -> None:
+    args = parse_args()
+    try:
+        if args.cmd == "roles":
+            cmd_roles(args, load_config())
+            return
+        endpoint = resolve_socket(args.socket)
+        ping = check_response(endpoint.call({"op": "ping"}))
+        if args.cmd == "ping":
+            print(json.dumps(ping, ensure_ascii=False, indent=2 if args.json else None))
+            return
+        if ping.get("protocol") != PROTOCOL:
+            raise ClientError("Selected Tern window does not support this CLI's delegation protocol. Update the plugin and CLI together.")
+        if args.cmd == "ls":
+            cmd_ls(args, endpoint)
+        elif args.cmd == "send":
+            cmd_send(args, load_config(), endpoint)
+        else:
+            cmd_simple(args, endpoint)
+    except (ValueError, EOFError, OSError, RuntimeError) as error:
+        if args.json:
+            response = error.response if isinstance(error, ClientError) else None
+            print(json.dumps(response or {"ok": False, "error": str(error)}, ensure_ascii=False, indent=2))
+        else:
+            print(f"Error: {error}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

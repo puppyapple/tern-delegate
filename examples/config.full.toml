@@ -1,0 +1,83 @@
+schema_version = 1
+
+[defaults]
+placement = "child_tab"
+locale = "en"
+python = "auto"
+
+[adapters.codex]
+dir = "~/.codex"
+
+[adapters.omp]
+config_path = "~/.omp/agent/config.yml"
+profiles_dir = "~/.omp/profiles"
+
+[adapters.pi.profiles.lab]
+dir = "~/.pi/agent"
+scope = "personal"
+goal_extension = "npm/node_modules/@narumitw/pi-goal/dist/index.ts"
+
+[adapters.pi.profiles.team]
+dir = "~/.pi-team/agent"
+scope = "work"
+
+[roles.coder]
+driver = "codex"
+label = "Codex"
+scope = "personal"
+notes = "Use the default from Codex settings."
+pinned_models = ["local/fast", "local/large"]
+
+[roles.research]
+driver = "pi"
+label = "Research"
+pi_profile = "lab"
+pinned_models = ["local/large"]
+
+[roles.team]
+driver = "pi"
+pi_profile = "team"
+scope = "work"
+default_model = "team/standard"
+
+[roles.review]
+driver = "omp"
+label = "Review"
+omp_profile = "default"
+omp_preset = "review"
+scope = "personal"
+
+[roles.editor]
+driver = "acp"
+backend_mode = "registered"
+command = ["tern", "acp", "editor"]
+skill_syntax = "slash"
+
+[roles.helper]
+driver = "acp"
+backend_mode = "stdio"
+backend = ["/opt/tools/bin/helper-acp", "--stdio"]
+models = ["local/standard", "local/fast"]
+default_model = "local/standard"
+env = { HELPER_LOG_LEVEL = "warn" }
+# Enable a capability only if the backend honors these environment variables.
+# TERN_DELEGATE_GOAL, TERN_DELEGATE_READONLY, and TERN_DELEGATE_NO_SUBAGENTS use "1".
+# TERN_DELEGATE_THINKING receives the requested effort level.
+supports_goal = false
+supports_effort = false
+supports_readonly = false
+supports_no_subagents = false
+
+[guards]
+# Before enabling strict mode, replace the roots and patterns with local values.
+enabled = false
+mode = "compat"
+work_roots = ["/srv/projects"]
+work_route_patterns = ["^team/"]
+personal_route_patterns = ["^local/"]
+work_preset_patterns = ["^team-"]
+personal_preset_patterns = ["^review$"]
+
+[remote_hosts.builder]
+python = "python3"
+plugin_dir = ""

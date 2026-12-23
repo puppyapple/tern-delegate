@@ -1,0 +1,5 @@
+schema_version = 1
+
+[roles.coder]
+driver = "codex"
+label = "Codex"

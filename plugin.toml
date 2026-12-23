@@ -1,0 +1,18 @@
+schema = 1
+id = "tern-delegate"
+name = "Tern Delegate"
+version = "1.0.0"
+description = "Delegate tasks to persistent workers, follow their progress in a live panel, and resume work across tabs."
+host = "host.luau"
+window = "window.luau"
+styles = ["styles/delegate-picker.css", "styles/delegate-live.css", "styles/delegate-subagents.css"]
+
+[[blocks]]
+id = "picker"
+title = "Delegate"
+palette = true
+
+[[blocks]]
+id = "live"
+title = "Delegate Live"
+palette = true
